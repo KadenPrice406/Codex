@@ -1,0 +1,24 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {os: windows-latest, name: Codex-Windows}
+          - {os: ubuntu-22.04, name: Codex-Linux}
+          - {os: macos-latest, name: Codex-Mac}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install PySide6 pyinstaller
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-cursor0
+      - if: runner.os != 'macOS'
+        run: pyinstaller --onefile --windowed --name ${{ matrix.name }} codex_app.py
+      - if: runner.os == 'macOS'
+        run: pyinstaller --windowed --name ${{ matrix.name }} codex_app.py && cd dist && tar -czf ${{ matrix.name }}.tar.gz ${{ matrix.name }}.app && rm -rf ${{ matrix.name }}.app ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: {name: "${{ matrix.name }}", path: dist/}
