@@ -1,5 +1,12 @@
-import base64, json, math, os, shutil, sys, time
+import base64, html, io, json, math, os, re, shutil, sys, time
 from pathlib import Path
+import numpy as np
+from reportlab.lib.colors import HexColor
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.platypus import BaseDocTemplate, Frame, PageBreak, PageTemplate, Paragraph, Spacer, Image as RImage, Table, TableStyle, KeepTogether
+from reportlab.platypus.tableofcontents import TableOfContents
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from PySide6.QtWidgets import *
@@ -12,252 +19,379 @@ def home():
     return p.parent
 
 DATA, BACKUPS = home() / "codex-data.json", home() / "backups"
-FIELDS = [("sci","Scientific name"),("habitat","Habitat"),("region","Region"),("diet","Diet or energy"),("size","Height (m)"),("from","Appears (Myr)"),("to","Extinct (Myr)"),("desc","Description"),("notes","Notes")]
+FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet","Diet or energy"),("group","Social structure"),("size","Height (m)"),("from","Appears (Myr)"),("to","Extinct (Myr)")]
+KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
+RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
+x = html.escape
 
-def decode(url):
-    return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
-
+def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
     b = QBuffer(); b.open(QIODevice.WriteOnly); img.save(b, "PNG")
     return "data:image/png;base64," + bytes(b.data().toBase64()).decode()
+def gray(img):
+    g = img.convertToFormat(QImage.Format_Grayscale8)
+    return np.array(np.frombuffer(g.constBits(), np.uint8).reshape(g.height(), g.bytesPerLine())[:, :g.width()], dtype=np.float32)
 
-def lift(img, strength=3):
+def lift(img, k=3.0):
     w, h = img.width(), img.height()
-    bg = img.scaled(max(1, w//24), max(1, h//24), Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    g, b = img.convertToFormat(QImage.Format_Grayscale8), bg.convertToFormat(QImage.Format_Grayscale8)
-    out = img.convertToFormat(QImage.Format_RGBA8888)
-    gp, bp, px, gs, os_ = bytes(g.constBits()), bytes(b.constBits()), bytearray(out.constBits()), g.bytesPerLine(), out.bytesPerLine()
-    for y in range(h):
-        for x in range(w):
-            a = (.93 - gp[y*gs+x] / (bp[y*gs+x] + 1)) * strength * 255
-            px[y*os_+x*4+3] = 0 if a < 0 else 255 if a > 255 else int(a)
-    return QImage(bytes(px), w, h, os_, QImage.Format_RGBA8888).copy()
+    bg = img.convertToFormat(QImage.Format_Grayscale8).scaled(max(1, w//24), max(1, h//24), Qt.IgnoreAspectRatio, Qt.SmoothTransformation).scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    o = img.convertToFormat(QImage.Format_RGBA8888)
+    px = np.array(np.frombuffer(o.constBits(), np.uint8).reshape(h, o.bytesPerLine())[:, :w*4]).reshape(h, w, 4)
+    px[..., 3] = np.clip((.93 - gray(img) / (gray(bg) + 1)) * k * 255, 0, 255)
+    return QImage(px.tobytes(), w, h, w*4, QImage.Format_RGBA8888).copy()
+
+def framed(img, width):
+    img = img.scaled(width-24, int(width*1.1), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    w, h = img.width()+24, img.height()+24
+    out = QImage(w, h, QImage.Format_ARGB32); out.fill(QColor("#eadcb2")); p = QPainter(out)
+    p.setCompositionMode(QPainter.CompositionMode_Multiply); p.drawImage(12, 12, img); p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+    p.setPen(QPen(QColor("#7c2a12"), 3)); p.drawRect(1, 1, w-3, h-3); p.setPen(QPen(QColor("#7c2a12"), 1)); p.drawRect(7, 7, w-15, h-15)
+    p.setPen(QPen(QColor("#b08a3e"), 4))
+    for X, Y, dx, dy in ((1, 1, 1, 1), (w-2, 1, -1, 1), (1, h-2, 1, -1), (w-2, h-2, -1, -1)):
+        p.drawLine(X, Y, X+dx*22, Y); p.drawLine(X, Y, X, Y+dy*22)
+    p.end(); return out
+
+def form_dialog(parent, title, rows):
+    d = QDialog(parent); d.setWindowTitle(title); f = QFormLayout(d)
+    for l, w in rows: f.addRow(l, w)
+    b = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel); b.accepted.connect(d.accept); b.rejected.connect(d.reject); f.addRow(b)
+    d.resize(540, d.sizeHint().height()); return d.exec()
+
+def checks(parent, title, items, on):
+    w = QListWidget()
+    for i, label in items:
+        it = QListWidgetItem(label, w); it.setData(Qt.UserRole, i); it.setCheckState(Qt.Checked if i in on else Qt.Unchecked)
+    if form_dialog(parent, title, [("", w)]):
+        return [w.item(n).data(Qt.UserRole) for n in range(w.count()) if w.item(n).checkState() == Qt.Checked]
 
 class Crop(QWidget):
     def __init__(s, img):
-        super().__init__(); s.img = img; s.setMinimumSize(640, 420); s.whole()
-    def whole(s):
-        s.box = QRectF(s.img.rect()); s.anchor = None; s.update()
-    def view(s):
-        k = min(s.width()/s.img.width(), s.height()/s.img.height())
-        return k, QRectF(0, 0, s.img.width()*k, s.img.height()*k)
+        super().__init__(); s.img, s.pv = img, None; s.setMinimumSize(640, 420); s.whole()
+    def whole(s): s.box = QRectF(s.img.rect()); s.anchor = None; s.update()
+    def k(s): return min(s.width()/s.img.width(), s.height()/s.img.height())
     def pos(s, e):
-        k, _ = s.view(); p = e.position()/k
-        return QPointF(min(max(p.x(), 0), s.img.width()), min(max(p.y(), 0), s.img.height()))
+        p = e.position()/s.k(); return QPointF(min(max(p.x(), 0), s.img.width()), min(max(p.y(), 0), s.img.height()))
     def mousePressEvent(s, e):
-        p, b = s.pos(e), s.box
-        s.anchor = p
-        for c, opposite in ((b.topLeft(), b.bottomRight()), (b.topRight(), b.bottomLeft()), (b.bottomLeft(), b.topRight()), (b.bottomRight(), b.topLeft())):
-            if (p-c).manhattanLength()*s.view()[0] < 30:
-                s.anchor = opposite
+        p, b = s.pos(e), s.box; s.anchor = p
+        for c, o in ((b.topLeft(), b.bottomRight()), (b.topRight(), b.bottomLeft()), (b.bottomLeft(), b.topRight()), (b.bottomRight(), b.topLeft())):
+            if (p-c).manhattanLength()*s.k() < 30: s.anchor = o
     def mouseMoveEvent(s, e):
-        if s.anchor is not None:
-            s.box = QRectF(s.anchor, s.pos(e)).normalized(); s.update()
+        if s.anchor is not None: s.box = QRectF(s.anchor, s.pos(e)).normalized(); s.update()
     def paintEvent(s, e):
-        p = QPainter(s); k, r = s.view()
-        p.fillRect(r, QColor("#efe2bd")); p.drawImage(r, s.img)
-        b = QRectF(s.box.topLeft()*k, s.box.size()*k)
-        shade = QPainterPath(); shade.addRect(r); shade.addRect(b)
-        p.fillPath(shade, QColor(0, 0, 0, 150)); p.setPen(QPen(QColor("#ffb52e"), 2)); p.drawRect(b)
-        for c in (b.topLeft(), b.topRight(), b.bottomLeft(), b.bottomRight()):
-            p.fillRect(QRectF(c-QPointF(5, 5), QSizeF(10, 10)), QColor("#ffb52e"))
+        p = QPainter(s); k = s.k(); r = QRectF(0, 0, s.img.width()*k, s.img.height()*k)
+        p.fillRect(r, QColor("#e3d3a4")); p.drawImage(r, s.pv or s.img)
+        b = QRectF(s.box.topLeft()*k, s.box.size()*k); sh = QPainterPath(); sh.addRect(r); sh.addRect(b)
+        p.fillPath(sh, QColor(0, 0, 0, 150)); p.setPen(QPen(QColor("#ffb52e"), 2)); p.drawRect(b)
 
 def develop(parent, img, fresh):
     d = QDialog(parent); d.setWindowTitle("Prepare plate"); v = QVBoxLayout(d)
-    c = Crop(img); ink = QCheckBox("Lift ink off the paper"); ink.setChecked(fresh)
-    v.addWidget(c); v.addWidget(ink)
-    for text, fn in (("Turn", lambda: (setattr(c, "img", c.img.transformed(QTransform().rotate(90))), c.whole())), ("Whole picture", c.whole), ("Mount plate", d.accept)):
-        btn = QPushButton(text); btn.clicked.connect(fn); v.addWidget(btn)
-    if not d.exec():
-        return None
-    r = c.box.toRect()
-    out = c.img.copy(r if r.width() > 10 and r.height() > 10 else c.img.rect())
-    return lift(out) if ink.isChecked() else out
+    c = Crop(img); ink = QCheckBox("Lift ink off the paper (live preview)"); ink.setChecked(fresh)
+    k = QSlider(Qt.Horizontal); k.setRange(10, 80); k.setValue(30)
+    def refresh(): c.pv = lift(c.img, k.value()/10) if ink.isChecked() else None; k.setEnabled(ink.isChecked()); c.update()
+    def turn(): c.img = c.img.transformed(QTransform().rotate(90)); c.whole(); refresh()
+    ink.toggled.connect(refresh); k.valueChanged.connect(refresh)
+    v.addWidget(QLabel("Crop: drag a box or pull its corners. Ink strength:")); v.addWidget(c); v.addWidget(ink); v.addWidget(k)
+    for t, fn in (("Turn", turn), ("Whole picture", c.whole), ("Mount plate", d.accept)):
+        b = QPushButton(t); b.clicked.connect(fn); v.addWidget(b)
+    refresh()
+    if not d.exec(): return None
+    r = c.box.toRect(); r = r if r.width() > 10 and r.height() > 10 else c.img.rect()
+    return (c.pv or c.img).copy(r)
 
 class Turn(QWidget):
-    def __init__(s, parent, old, new, forward):
-        super().__init__(parent); s.old, s.new, s.f = old, new, forward
-        s.resize(parent.size()); s.t = 0
-        s.a = QVariantAnimation(s, startValue=0.0, endValue=1.0, duration=700)
-        s.a.valueChanged.connect(lambda t: (setattr(s, "t", t), s.update()))
+    def __init__(s, parent, old, new, fwd):
+        super().__init__(parent); s.old, s.new, s.f, s.t = old, new, fwd, 0; s.resize(parent.size())
+        s.a = QVariantAnimation(s, startValue=0.0, endValue=1.0, duration=700); s.a.valueChanged.connect(lambda t: (setattr(s, "t", t), s.update()))
         s.a.finished.connect(s.deleteLater); s.show(); s.a.start()
     def paintEvent(s, e):
-        p = QPainter(s); w, h = s.width()/2, s.height(); r = s.old.devicePixelRatio()
-        def half(pm, i, target):
-            p.drawPixmap(target, pm, QRectF(i*w*r, 0, w*r, h*r))
-        half(s.old if s.f else s.new, 0, QRectF(0, 0, w, h))
-        half(s.new if s.f else s.old, 1, QRectF(w, 0, w, h))
-        c = math.cos(s.t*math.pi); right = (c > 0) == s.f; lw = w*abs(c)
-        leaf = QRectF(w if right else w-lw, 0, lw, h)
-        half(s.old if c > 0 else s.new, 1 if right else 0, leaf)
-        p.fillRect(leaf, QColor(0, 0, 0, int(110*(1-abs(c)))))
+        p = QPainter(s); w, h, r = s.width()/2, s.height(), s.old.devicePixelRatio()
+        half = lambda pm, i, t: p.drawPixmap(t, pm, QRectF(i*w*r, 0, w*r, h*r))
+        half(s.old if s.f else s.new, 0, QRectF(0, 0, w, h)); half(s.new if s.f else s.old, 1, QRectF(w, 0, w, h))
+        c = math.cos(s.t*math.pi); right = (c > 0) == s.f; lw = w*abs(c); leaf = QRectF(w if right else w-lw, 0, lw, h)
+        half(s.old if c > 0 else s.new, 1 if right else 0, leaf); p.fillRect(leaf, QColor(0, 0, 0, int(110*(1-abs(c)))))
 
+CSS = "h1{color:#7c2a12;font-size:26px}h3{color:#7c2a12}a{color:#7c2a12}"
 class Codex(QMainWindow):
     def __init__(s):
-        super().__init__(); s.setWindowTitle("Codex Machine"); s.resize(1000, 700)
-        s.db = json.loads(DATA.read_text("utf-8")) if DATA.exists() else None
-        s.db = s.db or {"e": {}, "map": ""}; s.cur = None; s.last = 0
+        super().__init__(); s.setWindowTitle("Codex Machine"); s.resize(1100, 740); s.cur = None; s.last = 0
+        s.db = json.loads(DATA.read_text("utf-8")) if DATA.exists() else {}
+        for k, v in (("e", {}), ("map", ""), ("taxa", {}), ("notes", {})): s.db.setdefault(k, v)
+        for e in s.db["e"].values():
+            for k, v in (("parts", []), ("expl", []), ("pics", []), ("custom", []), ("kin", []), ("eats", [])): e.setdefault(k, v)
         s.backup(True)
         bar = s.addToolBar("Menu"); bar.setMovable(False)
-        for text, fn in (("✚ New entry", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄ Page", lambda: s.step(-1)), ("Page ►", lambda: s.step(1)), ("Lineage", s.tree), ("Back up", lambda: s.backup(True))):
-            bar.addAction(text, fn)
-        s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget()
-        s.q.textChanged.connect(s.index); s.list.itemClicked.connect(lambda i: s.go(i.data(Qt.UserRole)))
-        side = QWidget(); side.setFixedWidth(220); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
-        s.book = QWidget(); h = QHBoxLayout(s.book); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(4)
-        s.left, s.right = QTextBrowser(), QTextBrowser(); h.addWidget(s.left); h.addWidget(s.right)
+        for t, fn in (("✚ New entry", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄ Page", lambda: s.step(-1)), ("Page ►", lambda: s.step(1)), ("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Lineage", s.tree), ("Export PDF book", s.pdf), ("Back up", lambda: s.backup(True))):
+            bar.addAction(t, fn)
+        s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget(); side = QWidget(); side.setFixedWidth(230); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
+        s.q.textChanged.connect(s.index); s.list.currentItemChanged.connect(lambda i, _: i and s.go(i.data(Qt.UserRole)))
+        s.book = QFrame(objectName="book"); h = QHBoxLayout(s.book); h.setSpacing(4)
+        s.left, s.right = QTextBrowser(openLinks=False), QTextBrowser(openLinks=False)
+        for pane in (s.left, s.right): pane.document().setDefaultStyleSheet(CSS); pane.anchorClicked.connect(s.link); h.addWidget(pane)
         main = QWidget(); m = QHBoxLayout(main); m.addWidget(side); m.addWidget(s.book); s.setCentralWidget(main)
-        QShortcut(QKeySequence(Qt.Key_Left), s, lambda: s.step(-1)); QShortcut(QKeySequence(Qt.Key_Right), s, lambda: s.step(1))
+        QShortcut(QKeySequence("Ctrl+N"), s, lambda: s.edit()); QShortcut(QKeySequence("Ctrl+E"), s, lambda: s.cur and s.edit(s.cur))
+        QShortcut(QKeySequence("Ctrl+F"), s, s.q.setFocus); QShortcut(QKeySequence("Ctrl+P"), s, s.pdf)
         s.index(); s.show_entry()
 
-    def ordered(s):
-        return sorted(s.db["e"].values(), key=lambda e: e["name"].lower())
+    def ordered(s): return sorted(s.db["e"].values(), key=lambda e: e["name"].lower())
     def backup(s, force=False):
         if DATA.exists() and (force or time.time()-s.last > 300):
-            BACKUPS.mkdir(exist_ok=True); s.last = time.time()
-            shutil.copyfile(DATA, BACKUPS / f"codex-{time.strftime('%Y%m%d-%H%M%S')}.json")
-            for f in sorted(BACKUPS.glob("codex-*.json"))[:-50]:
-                f.unlink()
+            BACKUPS.mkdir(exist_ok=True); s.last = time.time(); shutil.copyfile(DATA, BACKUPS / f"codex-{time.strftime('%Y%m%d-%H%M%S')}.json")
+            for f in sorted(BACKUPS.glob("codex-*.json"))[:-50]: f.unlink()
     def save(s):
-        s.backup(); tmp = DATA.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s.db), "utf-8"); os.replace(tmp, DATA)
-        s.statusBar().showMessage(f"Saved to {DATA}")
+        s.backup(); tmp = DATA.with_suffix(".tmp"); tmp.write_text(json.dumps(s.db), "utf-8"); os.replace(tmp, DATA); s.statusBar().showMessage(f"Saved to {DATA}")
     def index(s):
-        s.list.clear()
+        s.list.blockSignals(True); s.list.clear()
         for e in s.ordered():
-            if s.q.text().lower() in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","custom")]).lower():
+            if s.q.text().lower() in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower():
                 i = QListWidgetItem(f"{e['name']} · {e['kind']}"); i.setData(Qt.UserRole, e["id"]); s.list.addItem(i)
+                if e["id"] == s.cur: s.list.setCurrentItem(i)
+        s.list.blockSignals(False)
+    def chain(s, tid):
+        out = []
+        while tid in s.db["taxa"] and len(out) < 30: out.insert(0, s.db["taxa"][tid]); tid = out[0].get("parent")
+        return out
+    def taxa_flat(s, pid="", depth=0):
+        out = []
+        for t in sorted(s.db["taxa"].values(), key=lambda t: t["name"].lower()):
+            if (t.get("parent") or "") == pid: out += [(t["id"], "   "*depth + f"{t['rank']} {t['name']}")] + s.taxa_flat(t["id"], depth+1)
+        return out
+    def notes_for(s, e):
+        ids = [i for t in s.chain(e.get("taxon")) for i in t.get("expl", [])] + e["expl"]
+        return [i for n, i in enumerate(ids) if i in s.db["notes"] and i not in ids[:n]]
+    def rich(s, text):
+        names = {e["name"].lower(): "e:"+e["id"] for e in s.db["e"].values()}; names.update({n["title"].lower(): "n:"+n["id"] for n in s.db["notes"].values()})
+        return re.sub(r"\[\[(.+?)\]\]", lambda m: f'<a href="{names[m[1].lower()]}">{m[1]}</a>' if m[1].lower() in names else m[1], x(text).replace("\n", "<br>"))
 
     def show_entry(s):
         e = s.db["e"].get(s.cur)
-        for pane in (s.left, s.right):
-            pane.clear()
         if not e:
-            s.left.setHtml("<h1>Codex Machine</h1><p>Pick an entry or add one.</p>"); return
-        esc = lambda t: str(t).replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>")
-        page = f"<h1>{esc(e['name'])}</h1><i>{esc(e.get('sci',''))}</i>"
+            s.left.setHtml("<h1>Codex Machine</h1><p>Pick an entry, or press New entry.</p>"); s.right.setHtml(""); return
+        link = lambda ids: ", ".join(f'<a href="e:{i}">{x(s.db["e"][i]["name"])}</a>' for i in ids if i in s.db["e"])
+        page = f"<h1>{x(e['name'])}</h1><p><i>{x(e.get('sci',''))}</i><br>{x(' › '.join(t['rank']+' '+t['name'] for t in s.chain(e.get('taxon'))))}</p>"
         for n, p in enumerate(e["pics"]):
-            img = decode(p["url"]).scaled(340, 380, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            s.left.document().addResource(QTextDocument.ImageResource, QUrl(f"p{n}"), img)
-            page += f"<p align=center><img src='p{n}'><br>Plate {n+1}. {esc(p.get('cap',''))}</p>"
+            s.left.document().addResource(QTextDocument.ImageResource, QUrl(f"p{n}"), framed(decode(p["url"]), 330))
+            page += f"<p align=center><img src='p{n}'><br><small>Plate {n+1}. {x(p.get('cap',''))}</small></p>"
+        page += "<table cellpadding=3>" + "".join(f"<tr><td><b>{l}</b></td><td>{x(e[k])}</td></tr>" for k, l in FIELDS if e.get(k)) + "</table>"
         s.left.setHtml(page)
-        rows = [(l, e.get(k)) for k, l in FIELDS if k not in ("sci","desc")] + list(e["custom"])
-        names = lambda ids: ", ".join(s.db["e"][i]["name"] for i in ids if i in s.db["e"])
-        kin = set(e["kin"]) | {x["id"] for x in s.ordered() if e["id"] in x["kin"]}
-        rows += [("Descended from", names([e.get("parent")])), ("Shares an ancestor with", names(kin)), ("Eats", names(e["eats"]))]
-        s.right.setHtml(f"<p>{esc(e.get('desc',''))}</p>" + "".join(f"<p><b>{esc(l)}</b><br>{esc(v)}</p>" for l, v in rows if v))
-
+        kin = set(e["kin"]) | {o["id"] for o in s.ordered() if e["id"] in o["kin"]}
+        out = f"<p>{s.rich(e.get('desc',''))}</p>"
+        for p in e["parts"]: out += f"<h3>{x(p['title'])} <small>({p['kind']})</small></h3><p>{s.rich(p['text'])}</p>"
+        for a, b in e["custom"]: out += f"<p><b>{x(a)}</b><br>{s.rich(b)}</p>"
+        if e.get("notes"): out += f"<p><b>Notes</b><br>{s.rich(e['notes'])}</p>"
+        for l, v in (("Descended from", link([e.get("parent")])), ("Shares an ancestor with", link(kin)), ("Eats", link(e["eats"]))):
+            if v: out += f"<p><b>{l}</b><br>{v}</p>"
+        ex = s.notes_for(e)
+        if ex: out += "<h3>Explanations</h3><p>" + " · ".join(f'<a href="n:{i}">{x(s.db["notes"][i]["title"])}</a>' for i in ex) + "</p>"
+        s.right.setHtml(out)
+    def link(s, u):
+        k, _, i = u.toString().partition(":")
+        if k == "e" and i in s.db["e"]: s.go(i)
+        elif k == "n" and i in s.db["notes"]:
+            n = s.db["notes"][i]; d = QDialog(s); d.setWindowTitle(n["title"]); v = QVBoxLayout(d); b = QTextBrowser(openLinks=False)
+            b.setHtml(f"<h2>{x(n['title'])}</h2><p>{s.rich(n['text'])}</p>"); b.anchorClicked.connect(lambda u: (d.accept(), s.link(u))); v.addWidget(b); d.resize(480, 360); d.exec()
     def go(s, id):
-        names = [e["id"] for e in s.ordered()]
-        forward = s.cur not in names or names.index(id) > names.index(s.cur)
-        changed = id != s.cur; old = s.book.grab(); s.cur = id; s.show_entry()
-        if changed:
-            Turn(s.book, old, s.book.grab(), forward)
+        if id == s.cur: return
+        names = [e["id"] for e in s.ordered()]; fwd = s.cur not in names or names.index(id) > names.index(s.cur)
+        old = s.book.grab(); s.cur = id; s.show_entry(); s.index(); Turn(s.book, old, s.book.grab(), fwd)
     def step(s, d):
         ids = [e["id"] for e in s.ordered()]
-        if ids:
-            s.go(ids[(ids.index(s.cur)+d) % len(ids)] if s.cur in ids else ids[0])
+        if ids: s.go(ids[(ids.index(s.cur)+d) % len(ids)] if s.cur in ids else ids[0])
 
     def edit(s, id=None):
-        old = s.db["e"].get(id)
-        e = json.loads(json.dumps(old)) if old else {"id": f"e{int(time.time()*1000)}", "name": "", "kind": "Animal", "pics": [], "custom": [], "kin": [], "eats": []}
-        others = [x for x in s.ordered() if x["id"] != e["id"]]
-        e["kin"] = list(set(e["kin"]) | {x["id"] for x in others if e["id"] in x["kin"]})
-        d = QDialog(s); d.setWindowTitle("Entry"); d.resize(560, 640); outer = QVBoxLayout(d)
+        old = s.db["e"].get(id); e = json.loads(json.dumps(old)) if old else {"id": f"e{int(time.time()*1000)}", "name": "", "kind": "Animal", "pics": [], "custom": [], "kin": [], "eats": [], "parts": [], "expl": []}
+        others = [o for o in s.ordered() if o["id"] != e["id"]]; e["kin"] = list(set(e["kin"]) | {o["id"] for o in others if e["id"] in o["kin"]})
+        d = QDialog(s); d.setWindowTitle("Entry"); d.resize(600, 700); outer = QVBoxLayout(d)
         area = QScrollArea(widgetResizable=True); body = QWidget(); form = QFormLayout(body); area.setWidget(body); outer.addWidget(area)
-        name = QLineEdit(e["name"]); kind = QComboBox(); kind.addItems(["Animal","Plant","Fungus","Other"]); kind.setCurrentText(e["kind"])
-        form.addRow("Common name", name); form.addRow("Kind", kind); boxes = {}
-        for k, l in FIELDS:
-            boxes[k] = QPlainTextEdit(str(e.get(k, ""))); boxes[k].setFixedHeight(90 if k in ("desc","notes") else 32); form.addRow(l, boxes[k])
-        parent = QComboBox(); parent.addItem("None", "")
-        for x in others:
-            parent.addItem(x["name"], x["id"])
-        parent.setCurrentIndex(max(0, parent.findData(e.get("parent", "")))); form.addRow("Descended from", parent)
-        picks = {}
+        name = QLineEdit(e["name"]); kind = QComboBox(); kind.addItems(["Animal","Plant","Fungus","Other"]); kind.setCurrentText(e["kind"]); form.addRow("Common name", name); form.addRow("Kind", kind)
+        tax = QComboBox(); tax.addItem("Unclassified", "")
+        for i, l in s.taxa_flat(): tax.addItem(l, i)
+        tax.setCurrentIndex(max(0, tax.findData(e.get("taxon", "")))); form.addRow("Classification", tax)
+        boxes = {}
+        for k, l in [("sci","Scientific name")] + FIELDS + [("desc","Description"),("notes","Notes")]:
+            boxes[k] = QPlainTextEdit(str(e.get(k, ""))); boxes[k].setFixedHeight(110 if k in ("desc","notes") else 32); form.addRow(l, boxes[k])
+        def lst(label, items, add, change, remove):
+            w = QListWidget(); w.setFixedHeight(100); row = QHBoxLayout(); form.addRow(label, w); form.addRow(row)
+            for t, fn in (("Add", add), ("Edit", change), ("Remove", remove)): b = QPushButton(t); b.clicked.connect(fn); row.addWidget(b)
+            return w
+        def part(p=None):
+            t, k, b = QLineEdit(p["title"] if p else ""), QComboBox(), QPlainTextEdit(p["text"] if p else ""); k.addItems(KINDS); b.setMinimumHeight(220)
+            if p: k.setCurrentText(p["kind"])
+            if form_dialog(d, "Section", [("Title", t), ("Kind", k), ("Text (use [[Name]] to link)", b)]) and t.text().strip(): return {"title": t.text().strip(), "kind": k.currentText(), "text": b.toPlainText().strip()}
+        def dparts(): parts.clear(); parts.addItems([f"{p['title']} ({p['kind']})" for p in e["parts"]])
+        def padd():
+            if (p := part()): e["parts"].append(p); dparts()
+        def pedit():
+            if parts.currentRow() >= 0 and (p := part(e["parts"][parts.currentRow()])): e["parts"][parts.currentRow()] = p; dparts()
+        def prem():
+            if parts.currentRow() >= 0: e["parts"].pop(parts.currentRow()); dparts()
+        parts = lst("Sections (body parts, locomotion, feeding…)", None, padd, pedit, prem); dparts()
+        par = QComboBox(); par.addItem("None", "")
+        for o in others: par.addItem(o["name"], o["id"])
+        par.setCurrentIndex(max(0, par.findData(e.get("parent", "")))); form.addRow("Descended from", par)
+        pk = {}
         for k, l in (("kin","Shares an unnamed ancestor with"), ("eats","Eats")):
-            w = picks[k] = QListWidget(); w.setFixedHeight(100)
-            for x in others:
-                i = QListWidgetItem(x["name"], w); i.setData(Qt.UserRole, x["id"]); i.setCheckState(Qt.Checked if x["id"] in e[k] else Qt.Unchecked)
-            form.addRow(l, w)
-        custom = QPlainTextEdit("\n".join(f"{a}: {b.replace(chr(10), ' / ')}" for a, b in e["custom"])); form.addRow("Your categories\n(Name: details)", custom)
-        plates = QListWidget(); plates.setFixedHeight(90); form.addRow("Plates", plates)
-        def draw():
-            plates.clear(); plates.addItems([f"Plate {n+1} {p.get('cap','')}" for n, p in enumerate(e["pics"])])
-        def add():
+            w = pk[k] = QListWidget(); w.setFixedHeight(90); form.addRow(l, w)
+            for o in others:
+                it = QListWidgetItem(o["name"], w); it.setData(Qt.UserRole, o["id"]); it.setCheckState(Qt.Checked if o["id"] in e[k] else Qt.Unchecked)
+        ex = QPushButton("Attach explanations…"); form.addRow("Explanations", ex)
+        def pickx():
+            r = checks(d, "Explanations", [(i, n["title"]) for i, n in s.db["notes"].items()], e["expl"])
+            if r is not None: e["expl"] = r
+        ex.clicked.connect(pickx)
+        custom = QPlainTextEdit("\n".join(f"{a}: {b.replace(chr(10), ' / ')}" for a, b in e["custom"])); form.addRow("Other categories\n(Name: details)", custom)
+        plates = lst("Plates", None, lambda: addpic(), lambda: crop(), lambda: remove())
+        def draw(): plates.clear(); plates.addItems([f"Plate {n+1} {p.get('cap','')}" for n, p in enumerate(e["pics"])])
+        def addpic():
             f = QFileDialog.getOpenFileName(d, "Photo of a drawing", "", "Pictures (*.png *.jpg *.jpeg *.webp *.bmp)")[0]
             if f:
                 r = QImageReader(f); r.setAutoTransform(True); img = r.read()
-                if not img.isNull():
-                    out = develop(d, img.scaled(900, 900, Qt.KeepAspectRatio, Qt.SmoothTransformation), True)
-                    if out: e["pics"].append({"url": encode(out), "cap": ""}); draw()
+                if not img.isNull() and (out := develop(d, img.scaled(900, 900, Qt.KeepAspectRatio, Qt.SmoothTransformation), True)):
+                    t, _ = QInputDialog.getText(d, "Caption", "Caption"); e["pics"].append({"url": encode(out), "cap": t}); draw()
         def crop():
             n = plates.currentRow()
-            if n >= 0:
-                out = develop(d, decode(e["pics"][n]["url"]), False)
-                if out: e["pics"][n]["url"] = encode(out)
-        def caption():
-            n = plates.currentRow()
-            if n >= 0:
-                t, ok = QInputDialog.getText(d, "Caption", "Caption", text=e["pics"][n].get("cap",""))
-                if ok: e["pics"][n]["cap"] = t; draw()
+            if n >= 0 and (out := develop(d, decode(e["pics"][n]["url"]), False)): e["pics"][n]["url"] = encode(out)
         def remove():
-            if plates.currentRow() >= 0:
-                e["pics"].pop(plates.currentRow()); draw()
-        row = QHBoxLayout(); form.addRow(row)
-        for text, fn in (("Add picture", add), ("Crop again", crop), ("Caption", caption), ("Remove", remove)):
-            b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
-        draw()
-        ok = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel); outer.addWidget(ok)
-        ok.accepted.connect(d.accept); ok.rejected.connect(d.reject)
-        if not d.exec() or not name.text().strip():
-            return
-        p, seen = parent.currentData(), set()
+            if plates.currentRow() >= 0: e["pics"].pop(plates.currentRow()); draw()
+        draw(); bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel); outer.addWidget(bb); bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+        if old:
+            db_ = QPushButton("Delete entry"); bb.addButton(db_, QDialogButtonBox.DestructiveRole)
+            db_.clicked.connect(lambda: QMessageBox.question(d, "Delete", f"Delete {e['name']}?") == QMessageBox.Yes and d.done(2))
+        r = d.exec()
+        if r == 2:
+            s.db["e"].pop(e["id"]); [o.update(kin=[k for k in o["kin"] if k != e["id"]], eats=[k for k in o["eats"] if k != e["id"]], parent="" if o.get("parent") == e["id"] else o.get("parent")) for o in s.db["e"].values()]
+            s.cur = None; s.save(); s.index(); s.show_entry(); return
+        if not r or not name.text().strip(): return
+        p, seen = par.currentData(), set()
         while p in s.db["e"] and p not in seen:
-            if p == e["id"]:
-                QMessageBox.warning(s, "Lineage", "That ancestor is its own descendant."); p = None; break
+            if p == e["id"]: QMessageBox.warning(s, "Lineage", "That ancestor is its own descendant."); p = None; break
             seen.add(p); p = s.db["e"][p].get("parent")
-        e.update(name=name.text().strip(), kind=kind.currentText(), parent="" if p is None else parent.currentData())
-        for k, _ in FIELDS:
-            e[k] = boxes[k].toPlainText().strip()
-        for k, w in picks.items():
-            e[k] = [w.item(i).data(Qt.UserRole) for i in range(w.count()) if w.item(i).checkState() == Qt.Checked]
+        e.update(name=name.text().strip(), kind=kind.currentText(), taxon=tax.currentData(), parent="" if p is None else par.currentData())
+        for k, w in boxes.items(): e[k] = w.toPlainText().strip()
+        for k, w in pk.items(): e[k] = [w.item(i).data(Qt.UserRole) for i in range(w.count()) if w.item(i).checkState() == Qt.Checked]
         e["custom"] = [[a.strip(), b.strip()] for a, _, b in (l.partition(":") for l in custom.toPlainText().splitlines()) if a.strip()]
-        for x in others:
-            if x["id"] not in e["kin"] and e["id"] in x["kin"]:
-                x["kin"].remove(e["id"])
-        s.db["e"][e["id"]] = e; s.save(); s.cur = e["id"]; s.index(); s.show_entry()
+        for o in others:
+            if e["id"] not in e["kin"] and e["id"] in o["kin"]: o["kin"].remove(e["id"])
+        s.db["e"][e["id"]] = e; s.cur = e["id"]; s.save(); s.index(); s.show_entry()
 
+    def taxa(s):
+        d = QDialog(s); d.setWindowTitle("Taxonomy: ranks from domain down to species"); d.resize(600, 520); v = QVBoxLayout(d); t = QTreeWidget(headerHidden=True); v.addWidget(t)
+        def fill():
+            t.clear(); at = {"": t.invisibleRootItem()}
+            for i, l in s.taxa_flat():
+                it = QTreeWidgetItem([l.strip()]); it.setData(0, Qt.UserRole, i); at[s.db["taxa"][i].get("parent") or ""].addChild(it); at[i] = it
+            t.expandAll()
+        def sel(): it = t.currentItem(); return it.data(0, Qt.UserRole) if it else None
+        def form(tx=None):
+            n, r = QLineEdit(tx["name"] if tx else ""), QComboBox(editable=True); r.addItems(RANKS); r.setCurrentText(tx["rank"] if tx else RANKS[min(len(s.chain(sel())), 7)] if sel() else "Kingdom")
+            return (n.text().strip(), r.currentText().strip()) if form_dialog(d, "Taxon", [("Name", n), ("Rank", r)]) and n.text().strip() else None
+        def add(under):
+            if (f := form()): i = f"t{int(time.time()*1000)}"; s.db["taxa"][i] = {"id": i, "name": f[0], "rank": f[1], "parent": under or "", "expl": []}; s.save(); fill()
+        def edit():
+            if sel() and (f := form(s.db["taxa"][sel()])): s.db["taxa"][sel()].update(name=f[0], rank=f[1]); s.save(); fill()
+        def expl():
+            if sel() and (r := checks(d, "Explanations for this group and everything under it", [(i, n["title"]) for i, n in s.db["notes"].items()], s.db["taxa"][sel()]["expl"])) is not None: s.db["taxa"][sel()]["expl"] = r; s.save()
+        def delete():
+            i = sel()
+            if i and not any(c.get("parent") == i for c in s.db["taxa"].values()) and not any(e.get("taxon") == i for e in s.db["e"].values()): del s.db["taxa"][i]; s.save(); fill()
+            elif i: QMessageBox.information(d, "Taxonomy", "Remove or move its sub-groups and creatures first.")
+        for tx, fn in (("Add under selected", lambda: add(sel())), ("Add top level", lambda: add("")), ("Edit", edit), ("Explanations…", expl), ("Delete", delete)):
+            b = QPushButton(tx); b.clicked.connect(fn); v.addWidget(b)
+        fill(); d.exec(); s.show_entry()
+    def glossary(s):
+        d = QDialog(s); d.setWindowTitle("Explanations: ideas shared by many entries"); d.resize(520, 420); v = QVBoxLayout(d); w = QListWidget(); v.addWidget(w)
+        def fill(): w.clear(); [w.addItem(n["title"]) for n in sorted(s.db["notes"].values(), key=lambda n: n["title"].lower())]
+        def form(n=None):
+            t, b = QLineEdit(n["title"] if n else ""), QPlainTextEdit(n["text"] if n else ""); b.setMinimumHeight(220)
+            return (t.text().strip(), b.toPlainText().strip()) if form_dialog(d, "Explanation", [("Title", t), ("Text", b)]) and t.text().strip() else None
+        def cur(): return next((i for i, n in s.db["notes"].items() if n["title"] == w.currentItem().text()), None) if w.currentItem() else None
+        def add():
+            if (f := form()): i = f"n{int(time.time()*1000)}"; s.db["notes"][i] = {"id": i, "title": f[0], "text": f[1]}; s.save(); fill()
+        def edit():
+            if cur() and (f := form(s.db["notes"][cur()])): s.db["notes"][cur()].update(title=f[0], text=f[1]); s.save(); fill()
+        def delete():
+            i = cur()
+            if i: del s.db["notes"][i]; [o["expl"].remove(i) for o in list(s.db["e"].values()) + list(s.db["taxa"].values()) if i in o["expl"]]; s.save(); fill()
+        for t, fn in (("Add", add), ("Edit", edit), ("Delete", delete)): b = QPushButton(t); b.clicked.connect(fn); v.addWidget(b)
+        fill(); d.exec(); s.show_entry()
     def tree(s):
         E = s.db["e"]; up = {}
         def top(i):
             seen = set()
-            while E[i].get("parent") in E and i not in seen:
-                seen.add(i); i = E[i]["parent"]
+            while E[i].get("parent") in E and i not in seen: seen.add(i); i = E[i]["parent"]
             return i
-        def find(i):
-            return find(up[i]) if i in up else i
+        def find(i): return find(up[i]) if i in up else i
         for e in E.values():
             for k in e["kin"]:
                 if k in E:
                     a, b = find(top(e["id"])), find(top(k))
                     if a != b: up[a] = b
-        d = QDialog(s); d.setWindowTitle("Lineage"); d.resize(600, 500); v = QVBoxLayout(d)
-        t = QTreeWidget(headerHidden=True); v.addWidget(t)
+        d = QDialog(s); d.setWindowTitle("Lineage"); d.resize(600, 500); v = QVBoxLayout(d); t = QTreeWidget(headerHidden=True); v.addWidget(t)
         def node(at, e):
-            i = QTreeWidgetItem(at, [e["name"]])
-            for c in s.ordered():
-                if c.get("parent") == e["id"]: node(i, c)
+            i = QTreeWidgetItem(at, [e["name"]]); [node(i, c) for c in s.ordered() if c.get("parent") == e["id"]]
         groups = {}
         for e in s.ordered():
             if e.get("parent") not in E: groups.setdefault(find(e["id"]), []).append(e)
-        for members in groups.values():
-            at = QTreeWidgetItem(t, ["Unnamed ancestor"]) if len(members) > 1 else t
-            for e in members: node(at, e)
+        for m in groups.values():
+            at = QTreeWidgetItem(t, ["Unnamed ancestor"]) if len(m) > 1 else t
+            [node(at, e) for e in m]
         t.expandAll(); d.exec()
+
+    def pdf(s):
+        f = QFileDialog.getSaveFileName(s, "Export codex book", "codex.pdf", "PDF (*.pdf)")[0]
+        if not f: return
+        ink, red = HexColor("#241a0d"), HexColor("#7c2a12")
+        st = lambda n, **k: ParagraphStyle(n, **{"fontName": "Times-Roman", "textColor": ink, "fontSize": 11, "leading": 15, "spaceAfter": 6, **k})
+        body, H0, H1, H2 = st("b"), st("h0", fontName="Times-Bold", fontSize=30, leading=34, textColor=red), st("h1", fontName="Times-Bold", fontSize=22, leading=26, textColor=red), st("h2", fontName="Times-Bold", fontSize=13, textColor=red, spaceBefore=8)
+        cl = lambda t: t.encode("cp1252", "replace").decode("cp1252")
+        names = {e["name"].lower(): "e_"+e["id"] for e in s.db["e"].values()}; names.update({n["title"].lower(): "n_"+n["id"] for n in s.db["notes"].values()})
+        R = lambda t: re.sub(r"\[\[(.+?)\]\]", lambda m: f'<a href="#{names[m[1].lower()]}" color="#7c2a12">{m[1]}</a>' if m[1].lower() in names else m[1], cl(x(t)).replace("\n", "<br/>"))
+        def head(text, key, lvl, sty):
+            p = Paragraph(f'<a name="{key}"/>{cl(x(text))}', sty); p.toc = (lvl, cl(text), key); return p
+        class Doc(BaseDocTemplate):
+            def afterFlowable(me, fl):
+                if getattr(fl, "toc", None):
+                    lvl, text, key = fl.toc; me.notify("TOCEntry", (lvl, text, me.page, "t_"+key)); me.canv.bookmarkPage("t_"+key); me.canv.addOutlineEntry(text, "t_"+key, lvl, 0)
+        def deco(c, doc):
+            W, Hh = letter; c.setFillColor(HexColor("#efe2bd")); c.rect(0, 0, W, Hh, 0, 1); c.setStrokeColor(red); c.setLineWidth(3); c.rect(24, 24, W-48, Hh-48); c.setLineWidth(.8); c.rect(30, 30, W-60, Hh-60)
+            c.setFillColor(ink); c.setFont("Times-Roman", 10); c.drawCentredString(W/2, 38, str(doc.page))
+        doc = Doc(f, pagesize=letter, title="Codex", leftMargin=.9*inch, rightMargin=.9*inch, topMargin=.9*inch, bottomMargin=.9*inch)
+        doc.addPageTemplates([PageTemplate(id="p", frames=[Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height)], onPage=deco)])
+        toc = TableOfContents(); toc.levelStyles = [st("l0", fontName="Times-Bold", fontSize=13, leading=20), st("l1", leftIndent=18, leading=15, spaceAfter=0)]
+        story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A bestiary and herbarium", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak(), head("Entries", "entries", 0, H1)]
+        for e in s.ordered():
+            story += [head(e["name"], "e_"+e["id"], 1, H1), Paragraph(f"<i>{cl(x(e.get('sci','')))}</i>", body)]
+            if s.chain(e.get("taxon")): story.append(Paragraph(cl(x(" > ".join(t["rank"]+" "+t["name"] for t in s.chain(e["taxon"])))), body))
+            for n, p in enumerate(e["pics"]):
+                im = framed(decode(p["url"]), 400); bf = QBuffer(); bf.open(QIODevice.WriteOnly); im.save(bf, "PNG")
+                tb = Table([[RImage(io.BytesIO(bytes(bf.data())), width=im.width()*.75, height=im.height()*.75)], [Paragraph(f"<i>Plate {n+1}. {cl(x(p.get('cap','')))}</i>", body)]]); story.append(KeepTogether([tb, Spacer(1, 8)]))
+            if e.get("desc"): story.append(Paragraph(R(e["desc"]), body))
+            for p in e["parts"]: story += [Paragraph(f"{cl(x(p['title']))} ({p['kind']})", H2), Paragraph(R(p["text"]), body)]
+            for a, b in e["custom"]: story += [Paragraph(cl(x(a)), H2), Paragraph(R(b), body)]
+            for k, l in FIELDS:
+                if e.get(k): story.append(Paragraph(f"<b>{l}:</b> {cl(x(e[k]))}", body))
+            ex = s.notes_for(e)
+            if ex: story.append(Paragraph("<b>Explanations:</b> " + " · ".join(f'<a href="#n_{i}" color="#7c2a12">{cl(x(s.db["notes"][i]["title"]))}</a>' for i in ex), body))
+            story.append(PageBreak())
+        if s.db["notes"]:
+            story.append(head("Explanations", "expl", 0, H1))
+            for i, n in sorted(s.db["notes"].items(), key=lambda kv: kv[1]["title"].lower()): story += [head(n["title"], "n_"+i, 1, H2), Paragraph(R(n["text"]), body)]
+        try: doc.multiBuild(story); s.statusBar().showMessage(f"Exported {f}")
+        except Exception as ex: QMessageBox.warning(s, "Export failed", str(ex))
+
+class Keys(QObject):
+    def eventFilter(s, o, ev):
+        if ev.type() == QEvent.KeyPress and not ev.modifiers() and w.isActiveWindow() and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End):
+            if isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QComboBox)): return False
+            ids = [e["id"] for e in w.ordered()]
+            if ids: w.step(-1) if ev.key() == Qt.Key_Left else w.step(1) if ev.key() == Qt.Key_Right else w.go(ids[0 if ev.key() == Qt.Key_Home else -1])
+            return True
+        return False
 
 app = QApplication(sys.argv); app.setStyle("Fusion")
 app.setStyleSheet("""*{font-family:'Palatino Linotype',Palatino,serif;font-size:15px;border-radius:0}
 QMainWindow,QDialog,QToolBar,QStatusBar{background:#454e47;color:#ffc14d}QLabel,QCheckBox{color:#ffc14d}
 QPushButton,QToolButton{background:#2b302c;color:#ffc14d;border:4px outset #8a938b;padding:4px 10px}QPushButton:pressed,QToolButton:pressed{border-style:inset}
-QTextBrowser,QListWidget,QLineEdit,QPlainTextEdit,QTreeWidget,QComboBox{background:#efe2bd;color:#241a0d;border:4px ridge #9a7a35}""")
-w = Codex(); w.show(); sys.exit(app.exec())
+QLineEdit,QPlainTextEdit,QListWidget,QTreeWidget,QComboBox{background:#efe2bd;color:#241a0d;border:3px ridge #9a7a35}
+#book{background:#1a1a17;border:10px inset #333}
+QTextBrowser{color:#241a0d;border:4px double #9a7a35;background:qradialgradient(cx:.5,cy:.5,radius:.9,fx:.5,fy:.5,stop:0 #efe2bd,stop:.6 #eadcb2,stop:1 #cdb783)}""")
+w = Codex(); keys = Keys(); app.installEventFilter(keys); w.show(); sys.exit(app.exec())
