@@ -23,7 +23,7 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
-VERSION = "2.2"
+VERSION = "2.3"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -56,7 +56,7 @@ def form_dialog(parent, title, rows):
     d = QDialog(parent); d.setWindowTitle(title); f = QFormLayout(d)
     for l, w in rows: f.addRow(l, w)
     b = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel); b.accepted.connect(d.accept); b.rejected.connect(d.reject); f.addRow(b)
-    d.resize(540, d.sizeHint().height()); return d.exec()
+    d.resize(540, d.sizeHint().height()); r = d.exec(); form_dialog.keep = d; return r
 
 def checks(parent, title, items, on):
     w = QListWidget()
@@ -509,4 +509,8 @@ class Keys(QObject):
 
 app = QApplication(sys.argv); app.setStyle("Fusion")
 
+def hook(t, v, tb):
+    import traceback
+    QMessageBox.critical(None, "Something went wrong", "".join(traceback.format_exception(t, v, tb))[-1500:])
+sys.excepthook = hook
 w = Codex(); keys = Keys(); app.installEventFilter(keys); w.show(); sys.exit(app.exec())
