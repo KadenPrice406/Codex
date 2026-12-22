@@ -23,6 +23,7 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
+VERSION = "2.2"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -128,33 +129,54 @@ class Turn(QWidget):
         c = math.cos(s.t*math.pi); right = (c > 0) == s.f; lw = w*abs(c); leaf = QRectF(w if right else w-lw, 0, lw, h)
         half(s.old if c > 0 else s.new, 1 if right else 0, leaf); p.fillRect(leaf, QColor(0, 0, 0, int(110*(1-abs(c)))))
 
-CSS = "h1{color:#7c2a12;font-size:26px}h3{color:#7c2a12}a{color:#7c2a12}"
+CSS = ""
+def css(n): return f"h1{{color:#7c2a12;font-size:{int(n*1.8)}px}}h3{{color:#7c2a12}}a{{color:#7c2a12}}"
+def qss(n): return """*{font-family:'Palatino Linotype',Palatino,serif;font-size:@Npx;border-radius:0}
+QMainWindow,QDialog,QToolBar,QStatusBar,QMenuBar,QMenu{background:#454e47;color:#ffc14d}QLabel,QCheckBox{color:#ffc14d}
+QMenuBar::item:selected,QMenu::item:selected{background:#ffc14d;color:#221500}
+QPushButton,QToolButton{background:#2b302c;color:#ffc14d;border:3px outset #8a938b;padding:2px 8px}QPushButton:pressed,QToolButton:pressed{border-style:inset}
+QLineEdit,QPlainTextEdit,QListWidget,QTreeWidget,QComboBox{background:#efe2bd;color:#241a0d;border:3px ridge #9a7a35}
+#book{background:#1a1a17;border:8px inset #333}
+QTextBrowser{color:#241a0d;border:4px double #9a7a35;background:qradialgradient(cx:.5,cy:.5,radius:.9,fx:.5,fy:.5,stop:0 #efe2bd,stop:.6 #eadcb2,stop:1 #cdb783)}""".replace("@N", str(n))
 class Codex(QMainWindow):
     def __init__(s):
-        super().__init__(); s.setWindowTitle("Codex Machine"); s.resize(1100, 740); s.cur = None; s.last = 0; s.era = -1
+        super().__init__(); s.setWindowTitle(f"Codex Machine {VERSION}"); ag = QGuiApplication.primaryScreen().availableGeometry(); s.resize(min(1100, ag.width()), min(740, ag.height()))
+        s.set = QSettings("CodexMachine", "Codex"); s.size = int(s.set.value("size", 13 if ag.width() <= 1100 else 15)); s.cur = None; s.last = 0; s.era = -1
         s.db = json.loads(DATA.read_text("utf-8")) if DATA.exists() else {}
         for k, v in (("e", {}), ("map", ""), ("taxa", {}), ("notes", {})): s.db.setdefault(k, v)
         for e in s.db["e"].values():
             for k, v in (("parts", []), ("expl", []), ("pics", []), ("custom", []), ("kin", []), ("eats", [])): e.setdefault(k, v)
         s.backup(True)
-        bar = s.addToolBar("Menu"); bar.setMovable(False)
-        for t, fn in (("✚ New entry", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄ Page", lambda: s.step(-1)), ("Page ►", lambda: s.step(1)), ("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Lineage", s.tree), ("Export PDF book", s.pdf), ("Back up", lambda: s.backup(True))):
-            bar.addAction(t, fn)
-        vm = QMenu("Views ▾", s)
-        for t, fn in (("Gallery", s.gallery), ("Timeline", s.timeline), ("Compare", s.compare), ("Food web", s.web), ("Sizes", s.sizes), ("Range map (this entry)", s.rangemap), ("Atlas of all ranges", s.atlas)): vm.addAction(t, fn)
-        bar.addAction(vm.menuAction()); bar.widgetForAction(vm.menuAction()).setPopupMode(QToolButton.InstantPopup)
-        s.elab = QLabel("  Era: all time "); es = QSlider(Qt.Horizontal); es.setRange(-1, 500); es.setValue(-1); es.setFixedWidth(160); s.addToolBarBreak(); b2 = s.addToolBar("Era"); b2.setMovable(False); b2.addWidget(s.elab); b2.addWidget(es)
+        mb = s.menuBar()
+        def menu(title, items):
+            m = mb.addMenu(title)
+            for it in items:
+                if it is None: m.addSeparator()
+                else:
+                    a = m.addAction(it[0], it[1])
+                    if len(it) > 2: a.setShortcuts([QKeySequence(k) for k in it[2:]])
+        menu("&File", [("New entry", lambda: s.edit(), "Ctrl+N"), ("Edit entry", lambda: s.cur and s.edit(s.cur), "Ctrl+E"), None, ("Export PDF book", s.pdf, "Ctrl+P"), ("Back up now", lambda: s.backup(True), "Ctrl+S"), None, ("Quit", s.close, "Ctrl+Q")])
+        menu("&Book", [("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Lineage tree", s.tree)])
+        menu("&Views", [("Gallery", s.gallery), ("Timeline", s.timeline), ("Compare", s.compare), ("Food web", s.web), ("Sizes", s.sizes), ("Range map (this entry)", s.rangemap), ("Atlas of all ranges", s.atlas)])
+        menu("&View", [("Bigger text", lambda: s.zoom(1), "Ctrl+=", "Ctrl++"), ("Smaller text", lambda: s.zoom(-1), "Ctrl+-"), ("Show or hide contents list", lambda: s.side.setVisible(not s.side.isVisible()), "F9"), ("Full screen", lambda: s.showNormal() if s.isFullScreen() else s.showFullScreen(), "F11"), ("Find", lambda: s.q.setFocus(), "Ctrl+F")])
+        bar = s.addToolBar("Pages"); bar.setMovable(False)
+        for t, fn in (("✚ New", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄", lambda: s.step(-1)), ("►", lambda: s.step(1))): bar.addAction(t, fn)
+        s.elab = QLabel("  Era: all time "); es = QSlider(Qt.Horizontal); es.setRange(-1, 500); es.setValue(-1); es.setFixedWidth(150); bar.addWidget(s.elab); bar.addWidget(es)
         es.valueChanged.connect(lambda v: (setattr(s, "era", v), s.elab.setText("  Era: all time " if v < 0 else f"  Era: +{v} Myr "), s.index()))
-        s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget(); side = QWidget(); side.setFixedWidth(230); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
+        s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget(); side = s.side = QWidget(); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
         s.q.textChanged.connect(s.index); s.list.currentItemChanged.connect(lambda i, _: i and s.go(i.data(Qt.UserRole)))
         s.book = QFrame(objectName="book"); h = QHBoxLayout(s.book); h.setSpacing(4)
         s.left, s.right = QTextBrowser(openLinks=False), QTextBrowser(openLinks=False)
         for pane in (s.left, s.right): pane.document().setDefaultStyleSheet(CSS); pane.anchorClicked.connect(s.link); h.addWidget(pane)
         main = QWidget(); m = QHBoxLayout(main); m.addWidget(side); m.addWidget(s.book); s.setCentralWidget(main)
-        QShortcut(QKeySequence("Ctrl+N"), s, lambda: s.edit()); QShortcut(QKeySequence("Ctrl+E"), s, lambda: s.cur and s.edit(s.cur))
-        QShortcut(QKeySequence("Ctrl+F"), s, s.q.setFocus); QShortcut(QKeySequence("Ctrl+P"), s, s.pdf)
-        s.index(); s.show_entry()
+        s.apply(); s.index()
 
+    def apply(s):
+        global CSS
+        CSS = css(s.size); app.setStyleSheet(qss(s.size)); s.side.setFixedWidth(int(s.size*15))
+        for p in (s.left, s.right): p.document().setDefaultStyleSheet(CSS)
+        s.set.setValue("size", s.size); s.show_entry()
+    def zoom(s, d): s.size = max(9, min(28, s.size+d)); s.apply()
     def ordered(s): return sorted(s.db["e"].values(), key=lambda e: e["name"].lower())
     def backup(s, force=False):
         if DATA.exists() and (force or time.time()-s.last > 300):
@@ -228,7 +250,7 @@ class Codex(QMainWindow):
     def edit(s, id=None):
         old = s.db["e"].get(id); e = json.loads(json.dumps(old)) if old else {"id": f"e{int(time.time()*1000)}", "name": "", "kind": "Animal", "pics": [], "custom": [], "kin": [], "eats": [], "parts": [], "expl": []}
         others = [o for o in s.ordered() if o["id"] != e["id"]]; e["kin"] = list(set(e["kin"]) | {o["id"] for o in others if e["id"] in o["kin"]})
-        d = QDialog(s); d.setWindowTitle("Entry"); d.resize(600, 700); outer = QVBoxLayout(d)
+        d = QDialog(s); d.setWindowTitle("Entry"); d.resize(600, min(700, QGuiApplication.primaryScreen().availableGeometry().height()-60)); outer = QVBoxLayout(d)
         area = QScrollArea(widgetResizable=True); body = QWidget(); form = QFormLayout(body); area.setWidget(body); outer.addWidget(area)
         name = QLineEdit(e["name"]); kind = QComboBox(); kind.addItems(["Animal","Plant","Fungus","Other"]); kind.setCurrentText(e["kind"]); form.addRow("Common name", name); form.addRow("Kind", kind)
         tax = QComboBox(); tax.addItem("Unclassified", "")
@@ -486,10 +508,5 @@ class Keys(QObject):
         return False
 
 app = QApplication(sys.argv); app.setStyle("Fusion")
-app.setStyleSheet("""*{font-family:'Palatino Linotype',Palatino,serif;font-size:15px;border-radius:0}
-QMainWindow,QDialog,QToolBar,QStatusBar{background:#454e47;color:#ffc14d}QLabel,QCheckBox{color:#ffc14d}
-QPushButton,QToolButton{background:#2b302c;color:#ffc14d;border:4px outset #8a938b;padding:4px 10px}QPushButton:pressed,QToolButton:pressed{border-style:inset}
-QLineEdit,QPlainTextEdit,QListWidget,QTreeWidget,QComboBox{background:#efe2bd;color:#241a0d;border:3px ridge #9a7a35}
-#book{background:#1a1a17;border:10px inset #333}
-QTextBrowser{color:#241a0d;border:4px double #9a7a35;background:qradialgradient(cx:.5,cy:.5,radius:.9,fx:.5,fy:.5,stop:0 #efe2bd,stop:.6 #eadcb2,stop:1 #cdb783)}""")
+
 w = Codex(); keys = Keys(); app.installEventFilter(keys); w.show(); sys.exit(app.exec())
