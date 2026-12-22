@@ -64,6 +64,24 @@ def checks(parent, title, items, on):
     if form_dialog(parent, title, [("", w)]):
         return [w.item(n).data(Qt.UserRole) for n in range(w.count()) if w.item(n).checkState() == Qt.Checked]
 
+def num(v):
+    try: return float(v)
+    except (TypeError, ValueError): return None
+
+class Paint(QWidget):
+    def __init__(s, bg, rng):
+        super().__init__(); s.bg, s.erase = bg, False; s.rng = rng.scaled(600, 380).convertToFormat(QImage.Format_ARGB32) if rng else QImage(600, 380, QImage.Format_ARGB32)
+        if not rng: s.rng.fill(Qt.transparent)
+        s.setFixedSize(600, 380)
+    def paintEvent(s, e):
+        p = QPainter(s); p.fillRect(s.rect(), QColor("#b9c6b4"))
+        if s.bg: p.drawImage(s.rect(), s.bg)
+        p.setOpacity(.55); p.drawImage(0, 0, s.rng)
+    def mousePressEvent(s, e):
+        p = QPainter(s.rng); p.setCompositionMode(QPainter.CompositionMode_Clear if s.erase else QPainter.CompositionMode_Source)
+        p.fillRect(QRect(e.position().toPoint() - QPoint(9, 9), QSize(18, 18)), QColor("#b3260f") if not s.erase else Qt.transparent); p.end(); s.update()
+    mouseMoveEvent = mousePressEvent
+
 class Crop(QWidget):
     def __init__(s, img):
         super().__init__(); s.img, s.pv = img, None; s.setMinimumSize(640, 420); s.whole()
@@ -113,7 +131,7 @@ class Turn(QWidget):
 CSS = "h1{color:#7c2a12;font-size:26px}h3{color:#7c2a12}a{color:#7c2a12}"
 class Codex(QMainWindow):
     def __init__(s):
-        super().__init__(); s.setWindowTitle("Codex Machine"); s.resize(1100, 740); s.cur = None; s.last = 0
+        super().__init__(); s.setWindowTitle("Codex Machine"); s.resize(1100, 740); s.cur = None; s.last = 0; s.era = -1
         s.db = json.loads(DATA.read_text("utf-8")) if DATA.exists() else {}
         for k, v in (("e", {}), ("map", ""), ("taxa", {}), ("notes", {})): s.db.setdefault(k, v)
         for e in s.db["e"].values():
@@ -122,6 +140,11 @@ class Codex(QMainWindow):
         bar = s.addToolBar("Menu"); bar.setMovable(False)
         for t, fn in (("✚ New entry", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄ Page", lambda: s.step(-1)), ("Page ►", lambda: s.step(1)), ("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Lineage", s.tree), ("Export PDF book", s.pdf), ("Back up", lambda: s.backup(True))):
             bar.addAction(t, fn)
+        vm = QMenu("Views ▾", s)
+        for t, fn in (("Gallery", s.gallery), ("Timeline", s.timeline), ("Compare", s.compare), ("Food web", s.web), ("Sizes", s.sizes), ("Range map (this entry)", s.rangemap), ("Atlas of all ranges", s.atlas)): vm.addAction(t, fn)
+        bar.addAction(vm.menuAction()); bar.widgetForAction(vm.menuAction()).setPopupMode(QToolButton.InstantPopup)
+        s.elab = QLabel("  Era: all time "); es = QSlider(Qt.Horizontal); es.setRange(-1, 500); es.setValue(-1); es.setFixedWidth(160); s.addToolBarBreak(); b2 = s.addToolBar("Era"); b2.setMovable(False); b2.addWidget(s.elab); b2.addWidget(es)
+        es.valueChanged.connect(lambda v: (setattr(s, "era", v), s.elab.setText("  Era: all time " if v < 0 else f"  Era: +{v} Myr "), s.index()))
         s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget(); side = QWidget(); side.setFixedWidth(230); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
         s.q.textChanged.connect(s.index); s.list.currentItemChanged.connect(lambda i, _: i and s.go(i.data(Qt.UserRole)))
         s.book = QFrame(objectName="book"); h = QHBoxLayout(s.book); h.setSpacing(4)
@@ -144,8 +167,12 @@ class Codex(QMainWindow):
         for e in s.ordered():
             if s.q.text().lower() in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower():
                 i = QListWidgetItem(f"{e['name']} · {e['kind']}"); i.setData(Qt.UserRole, e["id"]); s.list.addItem(i)
+                if not s.alive(e): i.setForeground(QColor("#9a8a68"))
                 if e["id"] == s.cur: s.list.setCurrentItem(i)
         s.list.blockSignals(False)
+    def alive(s, e):
+        a, b = num(e.get("from")) or 0, num(e.get("to"))
+        return s.era < 0 or (a <= s.era and (b is None or s.era <= b))
     def chain(s, tid):
         out = []
         while tid in s.db["taxa"] and len(out) < 30: out.insert(0, s.db["taxa"][tid]); tid = out[0].get("parent")
@@ -165,7 +192,8 @@ class Codex(QMainWindow):
     def show_entry(s):
         e = s.db["e"].get(s.cur)
         if not e:
-            s.left.setHtml("<h1>Codex Machine</h1><p>Pick an entry, or press New entry.</p>"); s.right.setHtml(""); return
+            L = s.ordered(); s.left.setHtml(f"<h1>The Codex</h1><p>{len(L)} entries: " + ", ".join(f"{sum(e['kind']==k for e in L)} {k.lower()}" for k in ("Animal","Plant","Fungus","Other")) + f"<br>{len(s.db['taxa'])} taxonomic groups, {len(s.db['notes'])} explanations.</p><p>Pick an entry, or press New entry. Arrow keys turn pages.</p>")
+            s.right.setHtml("<h3>Entries</h3><p>" + "<br>".join(f'<a href="e:{e["id"]}">{x(e["name"])}</a>' for e in L) + "</p>"); return
         link = lambda ids: ", ".join(f'<a href="e:{i}">{x(s.db["e"][i]["name"])}</a>' for i in ids if i in s.db["e"])
         page = f"<h1>{x(e['name'])}</h1><p><i>{x(e.get('sci',''))}</i><br>{x(' › '.join(t['rank']+' '+t['name'] for t in s.chain(e.get('taxon'))))}</p>"
         for n, p in enumerate(e["pics"]):
@@ -336,6 +364,76 @@ class Codex(QMainWindow):
             [node(at, e) for e in m]
         t.expandAll(); d.exec()
 
+    def view(s, title, build):
+        d = QDialog(s); d.setWindowTitle(title); d.resize(900, 620); v = QVBoxLayout(d); sc = QGraphicsScene(); build(sc)
+        g = QGraphicsView(sc); g.setBackgroundBrush(QColor("#efe2bd")); g.setRenderHint(QPainter.Antialiasing); v.addWidget(g); d.exec()
+    def timeline(s):
+        L = sorted(s.db["e"].values(), key=lambda e: num(e.get("from")) or 0); mx = max([10] + [num(e.get("to")) or num(e.get("from")) or 0 for e in L]) * 1.1
+        def build(sc):
+            for i, e in enumerate(L):
+                a, b = num(e.get("from")) or 0, num(e.get("to")) or mx
+                sc.addText(f"{e['name']}  ({e.get('from') or 0} to {e.get('to') or 'living'} Myr)").setPos(0, i*30)
+                sc.addRect(280 + a/mx*560, i*30 + 6, max(4, (b-a)/mx*560), 14, QPen(Qt.NoPen), QColor("#7c2a12"))
+        s.view("Timeline (million years)", build)
+    def web(s):
+        L = [e for e in s.ordered() if s.alive(e)]; P = {}
+        def build(sc):
+            for i, e in enumerate(L): a = i/len(L)*math.tau; P[e["id"]] = QPointF(300*math.cos(a), 240*math.sin(a))
+            for e in L:
+                for f in e["eats"]:
+                    if f in P:
+                        a, b = P[f], P[e["id"]]; sc.addLine(QLineF(a, b), QPen(QColor("#7c2a12"), 2)); g = math.atan2(b.y()-a.y(), b.x()-a.x()); m = a + (b-a)*.8
+                        sc.addPolygon(QPolygonF([m, m - QPointF(14*math.cos(g-.4), 14*math.sin(g-.4)), m - QPointF(14*math.cos(g+.4), 14*math.sin(g+.4))]), QPen(Qt.NoPen), QColor("#7c2a12"))
+            for e in L: t = sc.addText(e["name"]); t.setPos(P[e["id"]] - QPointF(t.boundingRect().width()/2, 10))
+        s.view("Food web (arrows point from food to eater)", build)
+    def sizes(s):
+        L = [e for e in s.ordered() if s.alive(e) and num(e.get("size"))]; mx = max([1.7] + [num(e["size"]) for e in L])
+        def build(sc):
+            X = 0
+            for n, m, u in [("Human", 1.7, None)] + [(e["name"], num(e["size"]), e["pics"][0]["url"] if e["pics"] else None) for e in L]:
+                hg = m/mx*420
+                if u: pm = QPixmap.fromImage(decode(u)).scaledToHeight(int(hg), Qt.SmoothTransformation); sc.addPixmap(pm).setPos(X, 420-hg); wd = pm.width()
+                else: sc.addRect(X, 420-hg, 24, hg, QPen(Qt.NoPen), QColor("#241a0d")); wd = 24
+                sc.addText(f"{n}\n{m} m").setPos(X, 430); X += max(wd, 90) + 20
+        s.view("Plate of sizes (crop drawings tightly to compare fairly)", build)
+    def gallery(s):
+        d = QDialog(s); d.setWindowTitle("Gallery"); d.resize(900, 620); v = QVBoxLayout(d); w = QListWidget(); w.setViewMode(QListWidget.IconMode); w.setIconSize(QSize(200, 200)); w.setGridSize(QSize(230, 250)); w.setResizeMode(QListWidget.Adjust); v.addWidget(w)
+        for e in s.ordered():
+            if s.alive(e): it = QListWidgetItem(QIcon(QPixmap.fromImage(framed(decode(e["pics"][0]["url"]), 200))) if e["pics"] else QIcon(), e["name"]); it.setData(Qt.UserRole, e["id"]); w.addItem(it)
+        w.itemActivated.connect(lambda i: (d.accept(), s.go(i.data(Qt.UserRole)))); d.exec()
+    def compare(s):
+        d = QDialog(s); d.setWindowTitle("Compare"); d.resize(1000, 640); g = QGridLayout(d)
+        def col(n):
+            c = QComboBox(); [c.addItem(e["name"], e["id"]) for e in s.ordered()]; b = QTextBrowser(openLinks=False); b.document().setDefaultStyleSheet(CSS); c.setCurrentIndex(min(n, c.count()-1))
+            def fill():
+                e = s.db["e"].get(c.currentData())
+                if not e: return
+                h = f"<h2>{x(e['name'])}</h2><p>{x(' › '.join(t['rank']+' '+t['name'] for t in s.chain(e.get('taxon'))))}</p>"
+                if e["pics"]: b.document().addResource(QTextDocument.ImageResource, QUrl("p"), framed(decode(e["pics"][0]["url"]), 260)); h += "<p align=center><img src='p'></p>"
+                b.setHtml(h + "<table cellpadding=3>" + "".join(f"<tr><td><b>{l}</b></td><td>{x(e[k])}</td></tr>" for k, l in FIELDS if e.get(k)) + f"</table><p>{s.rich(e.get('desc',''))}</p>" + "".join(f"<h3>{x(p['title'])}</h3><p>{s.rich(p['text'])}</p>" for p in e["parts"]))
+            c.currentIndexChanged.connect(fill); fill(); g.addWidget(c, 0, n); g.addWidget(b, 1, n)
+        col(0); col(1); d.exec()
+    def rangemap(s):
+        e = s.db["e"].get(s.cur)
+        if not e: return
+        d = QDialog(s); d.setWindowTitle(f"Range of {e['name']}"); v = QVBoxLayout(d)
+        pt = Paint(decode(s.db["map"]) if s.db["map"] else None, decode(e["range"]) if e.get("range") else None); v.addWidget(pt)
+        def mapimg():
+            f = QFileDialog.getOpenFileName(d, "Your map drawing", "", "Pictures (*.png *.jpg *.jpeg *.webp)")[0]
+            if f and (o := develop(d, QImage(f).scaled(900, 900, Qt.KeepAspectRatio, Qt.SmoothTransformation), True)): s.db["map"] = encode(o); pt.bg = o; pt.update()
+        def mode(er): pt.erase = er
+        for t, fn in (("Paint", lambda: mode(False)), ("Erase", lambda: mode(True)), ("Use my own map drawing…", mapimg), ("Save range", d.accept)):
+            b = QPushButton(t); b.clicked.connect(fn); v.addWidget(b)
+        if d.exec(): e["range"] = encode(pt.rng)
+        s.save()
+    def atlas(s):
+        bg = QImage(600, 380, QImage.Format_ARGB32); bg.fill(QColor("#b9c6b4")); p = QPainter(bg)
+        if s.db["map"]: p.drawImage(QRect(0, 0, 600, 380), decode(s.db["map"]))
+        key = []; cols = ["#b3260f", "#1f4f8b", "#3d6b22", "#7a2c7a", "#b07400", "#006d6d"]
+        for e in [e for e in s.ordered() if e.get("range") and s.alive(e)]:
+            c = cols[len(key) % 6]; t = decode(e["range"]).convertToFormat(QImage.Format_ARGB32); q = QPainter(t); q.setCompositionMode(QPainter.CompositionMode_SourceIn); q.fillRect(t.rect(), QColor(c)); q.end()
+            p.setOpacity(.55); p.drawImage(0, 0, t); key.append(f'<span style="color:{c}">■ {x(e["name"])}</span>')
+        p.end(); d = QDialog(s); d.setWindowTitle("Atlas"); v = QVBoxLayout(d); l = QLabel(); l.setPixmap(QPixmap.fromImage(bg)); v.addWidget(l); v.addWidget(QLabel("  ".join(key) or "Paint some ranges first.")); d.exec()
     def pdf(s):
         f = QFileDialog.getSaveFileName(s, "Export codex book", "codex.pdf", "PDF (*.pdf)")[0]
         if not f: return
