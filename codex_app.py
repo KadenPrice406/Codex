@@ -23,7 +23,7 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
-VERSION = "2.5"
+VERSION = "2.6"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -155,12 +155,12 @@ class Codex(QMainWindow):
                 else:
                     a = m.addAction(it[0], it[1])
                     if len(it) > 2: a.setShortcuts([QKeySequence(k) for k in it[2:]])
-        menu("&File", [("New entry", lambda: s.edit(), "Ctrl+N"), ("Edit entry", lambda: s.cur and s.edit(s.cur), "Ctrl+E"), None, ("Export PDF book", s.pdf, "Ctrl+P"), ("Back up now", lambda: s.backup(True), "Ctrl+S"), None, ("Quit", s.close, "Ctrl+Q")])
+        menu("&File", [("New entry", lambda: s.edit(), "Ctrl+N"), ("Edit entry", lambda: s.edit_cur(), "Ctrl+E"), None, ("Export PDF book", s.pdf, "Ctrl+P"), ("Back up now", lambda: s.backup(True), "Ctrl+S"), None, ("Quit", s.close, "Ctrl+Q")])
         menu("&Book", [("Phylogenetic tree", s.phylo), ("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Ancestry links", s.tree)])
         menu("&Views", [("Gallery", s.gallery), ("Timeline", s.timeline), ("Compare", s.compare), ("Food web", s.web), ("Sizes", s.sizes), ("Range map (this entry)", s.rangemap), ("Atlas of all ranges", s.atlas)])
         menu("&View", [("Bigger text", lambda: s.zoom(1), "Ctrl+=", "Ctrl++"), ("Smaller text", lambda: s.zoom(-1), "Ctrl+-"), ("Show or hide contents list", lambda: s.side.setVisible(not s.side.isVisible()), "F9"), ("Full screen", lambda: s.showNormal() if s.isFullScreen() else s.showFullScreen(), "F11"), ("Find", lambda: s.q.setFocus(), "Ctrl+F")])
         bar = s.addToolBar("Pages"); bar.setMovable(False)
-        for t, fn in (("✚ New", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄", lambda: s.step(-1)), ("►", lambda: s.step(1))): bar.addAction(t, fn)
+        for t, fn in (("✚ New", lambda: s.edit()), ("Edit", lambda: s.edit_cur()), ("◄", lambda: s.step(-1)), ("►", lambda: s.step(1))): bar.addAction(t, fn)
         s.elab = QLabel("  Era: all time "); es = QSlider(Qt.Horizontal); es.setRange(-1, 500); es.setValue(-1); es.setFixedWidth(150); bar.addWidget(s.elab); bar.addWidget(es)
         es.valueChanged.connect(lambda v: (setattr(s, "era", v), s.elab.setText("  Era: all time " if v < 0 else f"  Era: +{v} Myr "), s.index()))
         s.q = QLineEdit(placeholderText="Search"); s.list = QTreeWidget(headerHidden=True); side = s.side = QWidget(); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
@@ -184,18 +184,21 @@ class Codex(QMainWindow):
             for f in sorted(BACKUPS.glob("codex-*.json"))[:-50]: f.unlink()
     def save(s):
         s.backup(); tmp = DATA.with_suffix(".tmp"); tmp.write_text(json.dumps(s.db), "utf-8"); os.replace(tmp, DATA); s.statusBar().showMessage(f"Saved to {DATA}")
-    def order(s):
-        T = s.db["taxa"]; out = []
-        def walk(pid):
-            for e in s.ordered():
-                if (e.get("taxon") or "") == pid: out.append(e)
-            for t in sorted(T.values(), key=lambda t: t["name"].lower()):
-                if (t.get("parent") or "") == pid and t["id"] != pid: walk(t["id"])
-        walk("")
-        for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+    def seq(s):
+        T = s.db["taxa"]; out = []; by = lambda: sorted(T.values(), key=lambda t: t["name"].lower())
+        def walk(tid):
+            out.append("t:" + tid)
+            out.extend(e["id"] for e in s.ordered() if e.get("taxon") == tid)
+            for t in by():
+                if (t.get("parent") or "") == tid and t["id"] != tid: walk(t["id"])
+        for t in by():
             if (t.get("parent") or "") == "": walk(t["id"])
-        out += [e for e in s.ordered() if e.get("taxon") and e["taxon"] not in T]
-        seen = set(); return [e for e in out if not (e["id"] in seen or seen.add(e["id"]))]
+        loose = [e["id"] for e in s.ordered() if (e.get("taxon") or "") not in T]
+        return out + (["t:_"] + loose if loose else [])
+    def order(s): return [s.db["e"][i] for i in s.seq() if i in s.db["e"]]
+    def edit_cur(s):
+        if s.cur and str(s.cur).startswith("t:"): s.taxa()
+        elif s.cur: s.edit(s.cur)
     def index(s):
         T = s.db["taxa"]; q = s.q.text().lower(); L = s.list; L.blockSignals(True); L.clear(); cur = [None]
         hit = lambda e: q in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower()
@@ -207,8 +210,9 @@ class Codex(QMainWindow):
             n = 0
             for t in sorted(T.values(), key=lambda t: t["name"].lower()):
                 if (t.get("parent") or "") == tid and t["id"] != tid:
-                    it = QTreeWidgetItem(); it.setFlags(Qt.ItemIsEnabled); it.setText(0, t["name"]); f = it.font(0); f.setBold(True); it.setFont(0, f); it.setForeground(0, QColor("#7c2a12"))
+                    it = QTreeWidgetItem(); it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); it.setText(0, t["name"]); it.setData(0, Qt.UserRole, "t:" + t["id"]); f = it.font(0); f.setBold(True); it.setFont(0, f); it.setForeground(0, QColor("#7c2a12"))
                     c = build(t["id"], it)
+                    if s.cur == "t:" + t["id"]: cur[0] = it
                     for e in s.ordered():
                         if e.get("taxon") == t["id"] and hit(e): leaf(it, e); c += 1
                     if c: par.addChild(it); n += c
@@ -216,7 +220,7 @@ class Codex(QMainWindow):
         build("", L.invisibleRootItem())
         loose = [e for e in s.ordered() if (e.get("taxon") or "") not in T and hit(e)]
         if loose:
-            h = QTreeWidgetItem(L, ["Unclassified"]); h.setFlags(Qt.ItemIsEnabled); [leaf(h, e) for e in loose]
+            h = QTreeWidgetItem(L, ["Unclassified"]); h.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); h.setData(0, Qt.UserRole, "t:_"); [leaf(h, e) for e in loose]
         L.expandAll()
         if cur[0]: L.setCurrentItem(cur[0])
         L.blockSignals(False)
@@ -239,13 +243,40 @@ class Codex(QMainWindow):
         names = {e["name"].lower(): "e:"+e["id"] for e in s.db["e"].values()}; names.update({n["title"].lower(): "n:"+n["id"] for n in s.db["notes"].values()})
         return re.sub(r"\[\[(.+?)\]\]", lambda m: f'<a href="{names[m[1].lower()]}">{m[1]}</a>' if m[1].lower() in names else m[1], x(text).replace("\n", "<br>"))
 
+    def show_taxon(s, tid):
+        T = s.db["taxa"]; loose = tid == "_"
+        t = {"name": "Unclassified", "rank": "", "desc": "Entries not yet placed in any group.", "expl": []} if loose else T[tid]
+        subs = [] if loose else [c for c in sorted(T.values(), key=lambda c: c["name"].lower()) if (c.get("parent") or "") == tid]
+        mem = [e for e in s.ordered() if ((e.get("taxon") or "") not in T) == loose and (loose or e.get("taxon") == tid)]
+        def below(i):
+            out = [e for e in s.ordered() if e.get("taxon") == i]
+            for c in T.values():
+                if (c.get("parent") or "") == i and c["id"] != i: out += below(c["id"])
+            return out
+        pool = mem if loose else below(tid); plates = [(e, e["pics"][0]) for e in pool if e["pics"]][:4]
+        path = " › ".join(c["name"] for c in s.chain(tid)[:-1]) if not loose else ""
+        page = f"<h1>{x(t['name'])}</h1><p><i>{x(t['rank'])}</i>{'<br>' + x(path) if path else ''}</p><p>{s.rich(t.get('desc', ''))}</p>"
+        if plates:
+            page += "<table cellpadding=6 align=center>"
+            for n, (e, p) in enumerate(plates):
+                s.left.document().addResource(QTextDocument.ImageResource, QUrl(f"tp{n}"), framed(decode(p["url"]), 150))
+                page += ("<tr>" if n % 2 == 0 else "") + f'<td align=center><a href="e:{e["id"]}"><img src="tp{n}"></a><br><small>{x(e["name"])}</small></td>' + ("</tr>" if n % 2 else "")
+            page += "</table>"
+        s.left.setHtml(page)
+        out = ""
+        if subs: out += "<h3>Groups within</h3><p>" + "<br>".join(f'<a href="t:{c["id"]}">{x(c["name"])}</a> <small>({x(c["rank"])})</small>' for c in subs) + "</p>"
+        if mem: out += "<h3>Entries</h3><p>" + "<br>".join(f'<a href="e:{e["id"]}">{x(e["name"])}</a>' for e in mem) + "</p>"
+        for i in t.get("expl", []):
+            if i in s.db["notes"]: out += f"<h3>{x(s.db['notes'][i]['title'])}</h3><p>{s.rich(s.db['notes'][i]['text'])}</p>"
+        s.right.setHtml(out)
     def show_entry(s):
+        if s.cur and str(s.cur).startswith("t:"): return s.show_taxon(s.cur[2:])
         e = s.db["e"].get(s.cur)
         if not e:
             L = s.ordered(); s.left.setHtml(f"<h1>The Codex</h1><p>{len(L)} entries: " + ", ".join(f"{sum(e['kind']==k for e in L)} {k.lower()}" for k in ("Animal","Lenstroph","Fungus","Other")) + f"<br>{len(s.db['taxa'])} taxonomic groups, {len(s.db['notes'])} explanations.</p><p>Pick an entry, or press New entry. Arrow keys turn pages.</p>")
             s.right.setHtml("<h3>Entries</h3><p>" + "<br>".join(f'<a href="e:{e["id"]}">{x(e["name"])}</a>' for e in L) + "</p>"); return
         link = lambda ids: ", ".join(f'<a href="e:{i}">{x(s.db["e"][i]["name"])}</a>' for i in ids if i in s.db["e"])
-        page = f"<h1>{x(e['name'])}</h1><p><i>{x(e.get('sci',''))}</i><br>{x(' › '.join(t['rank']+' '+t['name'] for t in s.chain(e.get('taxon'))))}</p>"
+        page = f"<h1>{x(e['name'])}</h1><p><i>{x(e.get('sci',''))}</i><br>{' › '.join(t['rank'] + ' <a href="t:' + t['id'] + '">' + x(t['name']) + '</a>' for t in s.chain(e.get('taxon')))}</p>"
         for n, p in enumerate(e["pics"]):
             s.left.document().addResource(QTextDocument.ImageResource, QUrl(f"p{n}"), framed(decode(p["url"]), 330))
             page += f"<p align=center><img src='p{n}'><br><small>Plate {n+1}. {x(p.get('cap',''))}</small></p>"
@@ -264,15 +295,16 @@ class Codex(QMainWindow):
     def link(s, u):
         k, _, i = u.toString().partition(":")
         if k == "e" and i in s.db["e"]: s.go(i)
+        elif k == "t" and (i in s.db["taxa"] or i == "_"): s.go("t:" + i)
         elif k == "n" and i in s.db["notes"]:
             n = s.db["notes"][i]; d = QDialog(s); d.setWindowTitle(n["title"]); v = QVBoxLayout(d); b = QTextBrowser(openLinks=False)
             b.setHtml(f"<h2>{x(n['title'])}</h2><p>{s.rich(n['text'])}</p>"); b.anchorClicked.connect(lambda u: (d.accept(), s.link(u))); v.addWidget(b); d.resize(480, 360); d.exec()
     def go(s, id):
         if id == s.cur: return
-        names = [e["id"] for e in s.order()]; fwd = s.cur not in names or names.index(id) > names.index(s.cur)
+        names = s.seq(); fwd = s.cur not in names or names.index(id) > names.index(s.cur)
         old = s.book.grab(); s.cur = id; s.show_entry(); s.index(); Turn(s.book, old, s.book.grab(), fwd)
     def step(s, d):
-        ids = [e["id"] for e in s.order()]
+        ids = s.seq()
         if ids: s.go(ids[(ids.index(s.cur)+d) % len(ids)] if s.cur in ids else ids[0])
 
     def edit(s, id=None):
@@ -361,11 +393,12 @@ class Codex(QMainWindow):
         def sel(): it = t.currentItem(); return it.data(0, Qt.UserRole) if it else None
         def form(tx=None):
             n, r = QLineEdit(tx["name"] if tx else ""), QComboBox(editable=True); r.addItems(RANKS); r.setCurrentText(tx["rank"] if tx else RANKS[min(len(s.chain(sel())), 7)] if sel() else "Kingdom")
-            return (n.text().strip(), r.currentText().strip()) if form_dialog(d, "Taxon", [("Name", n), ("Rank", r)]) and n.text().strip() else None
+            b = QPlainTextEdit(tx.get("desc", "") if tx else ""); b.setMinimumHeight(120)
+            return (n.text().strip(), r.currentText().strip(), b.toPlainText().strip()) if form_dialog(d, "Taxon", [("Name", n), ("Rank", r), ("Description", b)]) and n.text().strip() else None
         def add(under):
-            if (f := form()): i = f"t{int(time.time()*1000)}"; s.db["taxa"][i] = {"id": i, "name": f[0], "rank": f[1], "parent": under or "", "expl": []}; s.save(); fill()
+            if (f := form()): i = f"t{int(time.time()*1000)}"; s.db["taxa"][i] = {"id": i, "name": f[0], "rank": f[1], "parent": under or "", "expl": [], "desc": f[2]}; s.save(); fill()
         def edit():
-            if sel() and (f := form(s.db["taxa"][sel()])): s.db["taxa"][sel()].update(name=f[0], rank=f[1]); s.save(); fill()
+            if sel() and (f := form(s.db["taxa"][sel()])): s.db["taxa"][sel()].update(name=f[0], rank=f[1], desc=f[2]); s.save(); fill()
         def expl():
             if sel() and (r := checks(d, "Explanations for this group and everything under it", [(i, n["title"]) for i, n in s.db["notes"].items()], s.db["taxa"][sel()]["expl"])) is not None: s.db["taxa"][sel()]["expl"] = r; s.save()
         def delete():
@@ -374,7 +407,7 @@ class Codex(QMainWindow):
             elif i: QMessageBox.information(d, "Taxonomy", "Remove or move its sub-groups and creatures first.")
         for tx, fn in (("Add under selected", lambda: add(sel())), ("Add top level", lambda: add("")), ("Edit", edit), ("Explanations…", expl), ("Delete", delete)):
             b = QPushButton(tx); b.clicked.connect(fn); v.addWidget(b)
-        fill(); d.exec(); s.show_entry()
+        fill(); d.exec(); s.index(); s.show_entry()
     def glossary(s):
         d = QDialog(s); d.setWindowTitle("Explanations: ideas shared by many entries"); d.resize(520, 420); v = QVBoxLayout(d); w = QListWidget(); v.addWidget(w)
         def fill(): w.clear(); [w.addItem(n["title"]) for n in sorted(s.db["notes"].values(), key=lambda n: n["title"].lower())]
@@ -390,7 +423,7 @@ class Codex(QMainWindow):
             i = cur()
             if i: del s.db["notes"][i]; [o["expl"].remove(i) for o in list(s.db["e"].values()) + list(s.db["taxa"].values()) if i in o["expl"]]; s.save(); fill()
         for t, fn in (("Add", add), ("Edit", edit), ("Delete", delete)): b = QPushButton(t); b.clicked.connect(fn); v.addWidget(b)
-        fill(); d.exec(); s.show_entry()
+        fill(); d.exec(); s.index(); s.show_entry()
     def tree(s):
         E = s.db["e"]; up = {}
         def top(i):
@@ -508,7 +541,7 @@ class Codex(QMainWindow):
             for e in ents:
                 y[0] += 26; label(e["name"], x + step, y[0], eid=e["id"]); ys.append(y[0])
             if not ys: return None
-            my = (min(ys) + max(ys)) / 2; t = T[tid]; label(f'{t["name"]}', x, my - 12, bold=True)
+            my = (min(ys) + max(ys)) / 2; t = T[tid]; label(f'{t["name"]}', x, my - 12, bold=True, eid="t:" + tid)
             sc.addLine(x, my, x + 14, my, pen); sc.addLine(x + 14, min(ys), x + 14, max(ys), pen)
             for yy in ys: sc.addLine(x + 14, yy, x + step, yy, pen)
             return my
@@ -539,10 +572,27 @@ class Codex(QMainWindow):
             c.setFillColor(ink); c.setFont("Times-Roman", 10); c.drawCentredString(W/2, 38, str(doc.page))
         doc = Doc(f, pagesize=letter, title="Codex", leftMargin=.9*inch, rightMargin=.9*inch, topMargin=.9*inch, bottomMargin=.9*inch)
         doc.addPageTemplates([PageTemplate(id="p", frames=[Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height)], onPage=deco)])
-        toc = TableOfContents(); toc.levelStyles = [st("l0", fontName="Times-Bold", fontSize=13, leading=20), st("l1", leftIndent=18, leading=15, spaceAfter=0)]
-        story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A bestiary and herbarium", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak(), head("Entries", "entries", 0, H1)]
-        for e in s.order():
-            story += [head(e["name"], "e_"+e["id"], 1, H1), Paragraph(f"<i>{cl(x(e.get('sci','')))}</i>", body)]
+        toc = TableOfContents(); toc.levelStyles = [st("l0", fontName="Times-Bold", fontSize=13, leading=20)] + [st(f"l{k}", leftIndent=14*k, leading=15, spaceAfter=0) for k in range(1, 5)]
+        story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A bestiary and herbarium", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak()]
+        depth = lambda tid: max(0, len(s.chain(tid)) - 1)
+        def taxon_flow(tid):
+            T = s.db["taxa"]; loose = tid == "_"
+            t = {"name": "Unclassified", "rank": "", "desc": "Entries not yet placed in any group.", "expl": []} if loose else T[tid]; lv = 0 if loose else min(depth(tid), 3)
+            fl = [Spacer(1, 1.2*inch), head(t["name"], "x_" + tid, lv, H0 if lv == 0 else H1), Paragraph(f"<i>{cl(x(t['rank']))}</i>", body)]
+            if t.get("desc"): fl.append(Paragraph(R(t["desc"]), body))
+            subs = [] if loose else [c for c in sorted(T.values(), key=lambda c: c["name"].lower()) if (c.get("parent") or "") == tid]
+            mem = [e for e in s.ordered() if ((e.get("taxon") or "") not in T) == loose and (loose or e.get("taxon") == tid)]
+            if subs or mem: fl.append(Paragraph("In this group", H2))
+            fl += [Paragraph(f'<a href="#x_{c["id"]}" color="#7c2a12">{cl(x(c["name"]))}</a> ({cl(x(c["rank"]))})', body) for c in subs]
+            fl += [Paragraph(f'<a href="#e_{e["id"]}" color="#7c2a12">{cl(x(e["name"]))}</a>', body) for e in mem]
+            for i in t.get("expl", []):
+                if i in s.db["notes"]: fl += [Paragraph(cl(x(s.db["notes"][i]["title"])), H2), Paragraph(R(s.db["notes"][i]["text"]), body)]
+            return fl + [PageBreak()]
+        for it in s.seq():
+            if it.startswith("t:"):
+                story += taxon_flow(it[2:]); continue
+            e = s.db["e"][it]; lvl = min(depth(e["taxon"]) + 1, 4) if e.get("taxon") in s.db["taxa"] else 1
+            story += [head(e["name"], "e_"+e["id"], lvl, H1), Paragraph(f"<i>{cl(x(e.get('sci','')))}</i>", body)]
             if s.chain(e.get("taxon")): story.append(Paragraph(cl(x(" > ".join(t["rank"]+" "+t["name"] for t in s.chain(e["taxon"])))), body))
             for n, p in enumerate(e["pics"]):
                 im = framed(decode(p["url"]), 400); bf = QBuffer(); bf.open(QIODevice.WriteOnly); im.save(bf, "PNG")
@@ -565,7 +615,7 @@ class Keys(QObject):
     def eventFilter(s, o, ev):
         if ev.type() == QEvent.KeyPress and not ev.modifiers() and w.isActiveWindow() and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End):
             if isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QComboBox)): return False
-            ids = [e["id"] for e in w.order()]
+            ids = w.seq()
             if ids: w.step(-1) if ev.key() == Qt.Key_Left else w.step(1) if ev.key() == Qt.Key_Right else w.go(ids[0 if ev.key() == Qt.Key_Home else -1])
             return True
         return False
