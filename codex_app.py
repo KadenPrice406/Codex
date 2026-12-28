@@ -23,7 +23,7 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
-VERSION = "2.4"
+VERSION = "2.5"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -156,15 +156,15 @@ class Codex(QMainWindow):
                     a = m.addAction(it[0], it[1])
                     if len(it) > 2: a.setShortcuts([QKeySequence(k) for k in it[2:]])
         menu("&File", [("New entry", lambda: s.edit(), "Ctrl+N"), ("Edit entry", lambda: s.cur and s.edit(s.cur), "Ctrl+E"), None, ("Export PDF book", s.pdf, "Ctrl+P"), ("Back up now", lambda: s.backup(True), "Ctrl+S"), None, ("Quit", s.close, "Ctrl+Q")])
-        menu("&Book", [("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Lineage tree", s.tree)])
+        menu("&Book", [("Phylogenetic tree", s.phylo), ("Taxonomy", s.taxa), ("Explanations", s.glossary), ("Ancestry links", s.tree)])
         menu("&Views", [("Gallery", s.gallery), ("Timeline", s.timeline), ("Compare", s.compare), ("Food web", s.web), ("Sizes", s.sizes), ("Range map (this entry)", s.rangemap), ("Atlas of all ranges", s.atlas)])
         menu("&View", [("Bigger text", lambda: s.zoom(1), "Ctrl+=", "Ctrl++"), ("Smaller text", lambda: s.zoom(-1), "Ctrl+-"), ("Show or hide contents list", lambda: s.side.setVisible(not s.side.isVisible()), "F9"), ("Full screen", lambda: s.showNormal() if s.isFullScreen() else s.showFullScreen(), "F11"), ("Find", lambda: s.q.setFocus(), "Ctrl+F")])
         bar = s.addToolBar("Pages"); bar.setMovable(False)
         for t, fn in (("✚ New", lambda: s.edit()), ("Edit", lambda: s.cur and s.edit(s.cur)), ("◄", lambda: s.step(-1)), ("►", lambda: s.step(1))): bar.addAction(t, fn)
         s.elab = QLabel("  Era: all time "); es = QSlider(Qt.Horizontal); es.setRange(-1, 500); es.setValue(-1); es.setFixedWidth(150); bar.addWidget(s.elab); bar.addWidget(es)
         es.valueChanged.connect(lambda v: (setattr(s, "era", v), s.elab.setText("  Era: all time " if v < 0 else f"  Era: +{v} Myr "), s.index()))
-        s.q = QLineEdit(placeholderText="Search"); s.list = QListWidget(); side = s.side = QWidget(); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
-        s.q.textChanged.connect(s.index); s.list.currentItemChanged.connect(lambda i, _: i and s.go(i.data(Qt.UserRole)))
+        s.q = QLineEdit(placeholderText="Search"); s.list = QTreeWidget(headerHidden=True); side = s.side = QWidget(); v = QVBoxLayout(side); v.addWidget(s.q); v.addWidget(s.list)
+        s.q.textChanged.connect(s.index); s.list.currentItemChanged.connect(lambda i, _: i and i.data(0, Qt.UserRole) and s.go(i.data(0, Qt.UserRole)))
         s.book = QFrame(objectName="book"); h = QHBoxLayout(s.book); h.setSpacing(4)
         s.left, s.right = QTextBrowser(openLinks=False), QTextBrowser(openLinks=False)
         for pane in (s.left, s.right): pane.document().setDefaultStyleSheet(CSS); pane.anchorClicked.connect(s.link); h.addWidget(pane)
@@ -173,7 +173,7 @@ class Codex(QMainWindow):
 
     def apply(s):
         global CSS
-        CSS = css(s.size); app.setStyleSheet(qss(s.size)); s.side.setFixedWidth(int(s.size*15))
+        CSS = css(s.size); app.setStyleSheet(qss(s.size)); s.side.setFixedWidth(int(s.size*19))
         for p in (s.left, s.right): p.document().setDefaultStyleSheet(CSS)
         s.set.setValue("size", s.size); s.show_entry()
     def zoom(s, d): s.size = max(9, min(28, s.size+d)); s.apply()
@@ -184,14 +184,42 @@ class Codex(QMainWindow):
             for f in sorted(BACKUPS.glob("codex-*.json"))[:-50]: f.unlink()
     def save(s):
         s.backup(); tmp = DATA.with_suffix(".tmp"); tmp.write_text(json.dumps(s.db), "utf-8"); os.replace(tmp, DATA); s.statusBar().showMessage(f"Saved to {DATA}")
+    def order(s):
+        T = s.db["taxa"]; out = []
+        def walk(pid):
+            for e in s.ordered():
+                if (e.get("taxon") or "") == pid: out.append(e)
+            for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+                if (t.get("parent") or "") == pid and t["id"] != pid: walk(t["id"])
+        walk("")
+        for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+            if (t.get("parent") or "") == "": walk(t["id"])
+        out += [e for e in s.ordered() if e.get("taxon") and e["taxon"] not in T]
+        seen = set(); return [e for e in out if not (e["id"] in seen or seen.add(e["id"]))]
     def index(s):
-        s.list.blockSignals(True); s.list.clear()
-        for e in s.ordered():
-            if s.q.text().lower() in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower():
-                i = QListWidgetItem(f"{e['name']} · {e['kind']}"); i.setData(Qt.UserRole, e["id"]); s.list.addItem(i)
-                if not s.alive(e): i.setForeground(QColor("#9a8a68"))
-                if e["id"] == s.cur: s.list.setCurrentItem(i)
-        s.list.blockSignals(False)
+        T = s.db["taxa"]; q = s.q.text().lower(); L = s.list; L.blockSignals(True); L.clear(); cur = [None]
+        hit = lambda e: q in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower()
+        def leaf(par, e):
+            i = QTreeWidgetItem(par, [e["name"]]); i.setData(0, Qt.UserRole, e["id"])
+            if not s.alive(e): i.setForeground(0, QColor("#9a8a68"))
+            if e["id"] == s.cur: cur[0] = i
+        def build(tid, par):
+            n = 0
+            for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+                if (t.get("parent") or "") == tid and t["id"] != tid:
+                    it = QTreeWidgetItem(); it.setFlags(Qt.ItemIsEnabled); it.setText(0, t["name"]); f = it.font(0); f.setBold(True); it.setFont(0, f); it.setForeground(0, QColor("#7c2a12"))
+                    c = build(t["id"], it)
+                    for e in s.ordered():
+                        if e.get("taxon") == t["id"] and hit(e): leaf(it, e); c += 1
+                    if c: par.addChild(it); n += c
+            return n
+        build("", L.invisibleRootItem())
+        loose = [e for e in s.ordered() if (e.get("taxon") or "") not in T and hit(e)]
+        if loose:
+            h = QTreeWidgetItem(L, ["Unclassified"]); h.setFlags(Qt.ItemIsEnabled); [leaf(h, e) for e in loose]
+        L.expandAll()
+        if cur[0]: L.setCurrentItem(cur[0])
+        L.blockSignals(False)
     def alive(s, e):
         a, b = num(e.get("from")) or 0, num(e.get("to"))
         return s.era < 0 or (a <= s.era and (b is None or s.era <= b))
@@ -241,10 +269,10 @@ class Codex(QMainWindow):
             b.setHtml(f"<h2>{x(n['title'])}</h2><p>{s.rich(n['text'])}</p>"); b.anchorClicked.connect(lambda u: (d.accept(), s.link(u))); v.addWidget(b); d.resize(480, 360); d.exec()
     def go(s, id):
         if id == s.cur: return
-        names = [e["id"] for e in s.ordered()]; fwd = s.cur not in names or names.index(id) > names.index(s.cur)
+        names = [e["id"] for e in s.order()]; fwd = s.cur not in names or names.index(id) > names.index(s.cur)
         old = s.book.grab(); s.cur = id; s.show_entry(); s.index(); Turn(s.book, old, s.book.grab(), fwd)
     def step(s, d):
-        ids = [e["id"] for e in s.ordered()]
+        ids = [e["id"] for e in s.order()]
         if ids: s.go(ids[(ids.index(s.cur)+d) % len(ids)] if s.cur in ids else ids[0])
 
     def edit(s, id=None):
@@ -456,6 +484,41 @@ class Codex(QMainWindow):
             c = cols[len(key) % 6]; t = decode(e["range"]).convertToFormat(QImage.Format_ARGB32); q = QPainter(t); q.setCompositionMode(QPainter.CompositionMode_SourceIn); q.fillRect(t.rect(), QColor(c)); q.end()
             p.setOpacity(.55); p.drawImage(0, 0, t); key.append(f'<span style="color:{c}">■ {x(e["name"])}</span>')
         p.end(); d = QDialog(s); d.setWindowTitle("Atlas"); v = QVBoxLayout(d); l = QLabel(); l.setPixmap(QPixmap.fromImage(bg)); v.addWidget(l); v.addWidget(QLabel("  ".join(key) or "Paint some ranges first.")); d.exec()
+    def phylo(s):
+        T, E_ = s.db["taxa"], s.db["e"]; sc = QGraphicsScene(); y = [0]; xmax = [0]; step = 190
+        d = QDialog(s); d.setWindowTitle("Phylogenetic tree: click any name to open it"); d.resize(1000, 680); v = QVBoxLayout(d)
+        class View(QGraphicsView):
+            def mousePressEvent(me, ev):
+                it = me.itemAt(ev.position().toPoint())
+                if it and it.data(0): d.accept(); s.go(it.data(0))
+                else: super().mousePressEvent(ev)
+        def label(text, x, yy, bold=False, eid=None):
+            t = sc.addText(text); f = t.font(); f.setBold(bold); t.setFont(f); t.setDefaultTextColor(QColor("#7c2a12" if bold else "#241a0d")); t.setPos(x + 6, yy - t.boundingRect().height()/2); t.setZValue(2)
+            if bold: sc.addRect(t.sceneBoundingRect(), QPen(Qt.NoPen), QColor("#efe2bd")).setZValue(1)
+            if eid: t.setData(0, eid); t.setCursor(Qt.PointingHandCursor)
+            xmax[0] = max(xmax[0], x + 12 + t.boundingRect().width())
+        pen = QPen(QColor("#7c2a12"), 2)
+        def node(tid, x, top=False):
+            ys = []
+            ents = [e for e in s.ordered() if e.get("taxon") == tid]
+            kids = [t for t in sorted(T.values(), key=lambda t: t["name"].lower()) if (t.get("parent") or "") == tid and t["id"] != tid]
+            for t in kids:
+                c = node(t["id"], x + step)
+                if c is not None: ys.append(c)
+            for e in ents:
+                y[0] += 26; label(e["name"], x + step, y[0], eid=e["id"]); ys.append(y[0])
+            if not ys: return None
+            my = (min(ys) + max(ys)) / 2; t = T[tid]; label(f'{t["name"]}', x, my - 12, bold=True)
+            sc.addLine(x, my, x + 14, my, pen); sc.addLine(x + 14, min(ys), x + 14, max(ys), pen)
+            for yy in ys: sc.addLine(x + 14, yy, x + step, yy, pen)
+            return my
+        for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+            if (t.get("parent") or "") == "": node(t["id"], 10); y[0] += 18
+        loose = [e for e in s.ordered() if (e.get("taxon") or "") not in T]
+        if loose:
+            label("Unclassified", 10, y[0] + 26, bold=True)
+            for e in loose: y[0] += 26; label(e["name"], 10 + step, y[0] + 26, eid=e["id"])
+        g = View(sc); g.setBackgroundBrush(QColor("#efe2bd")); g.setRenderHint(QPainter.Antialiasing); v.addWidget(g); d.exec()
     def pdf(s):
         f = QFileDialog.getSaveFileName(s, "Export codex book", "codex.pdf", "PDF (*.pdf)")[0]
         if not f: return
@@ -478,7 +541,7 @@ class Codex(QMainWindow):
         doc.addPageTemplates([PageTemplate(id="p", frames=[Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height)], onPage=deco)])
         toc = TableOfContents(); toc.levelStyles = [st("l0", fontName="Times-Bold", fontSize=13, leading=20), st("l1", leftIndent=18, leading=15, spaceAfter=0)]
         story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A bestiary and herbarium", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak(), head("Entries", "entries", 0, H1)]
-        for e in s.ordered():
+        for e in s.order():
             story += [head(e["name"], "e_"+e["id"], 1, H1), Paragraph(f"<i>{cl(x(e.get('sci','')))}</i>", body)]
             if s.chain(e.get("taxon")): story.append(Paragraph(cl(x(" > ".join(t["rank"]+" "+t["name"] for t in s.chain(e["taxon"])))), body))
             for n, p in enumerate(e["pics"]):
@@ -502,7 +565,7 @@ class Keys(QObject):
     def eventFilter(s, o, ev):
         if ev.type() == QEvent.KeyPress and not ev.modifiers() and w.isActiveWindow() and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End):
             if isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QComboBox)): return False
-            ids = [e["id"] for e in w.ordered()]
+            ids = [e["id"] for e in w.order()]
             if ids: w.step(-1) if ev.key() == Qt.Key_Left else w.step(1) if ev.key() == Qt.Key_Right else w.go(ids[0 if ev.key() == Qt.Key_Home else -1])
             return True
         return False
