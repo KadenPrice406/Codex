@@ -23,7 +23,7 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
-VERSION = "2.3"
+VERSION = "2.4"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -214,7 +214,7 @@ class Codex(QMainWindow):
     def show_entry(s):
         e = s.db["e"].get(s.cur)
         if not e:
-            L = s.ordered(); s.left.setHtml(f"<h1>The Codex</h1><p>{len(L)} entries: " + ", ".join(f"{sum(e['kind']==k for e in L)} {k.lower()}" for k in ("Animal","Plant","Fungus","Other")) + f"<br>{len(s.db['taxa'])} taxonomic groups, {len(s.db['notes'])} explanations.</p><p>Pick an entry, or press New entry. Arrow keys turn pages.</p>")
+            L = s.ordered(); s.left.setHtml(f"<h1>The Codex</h1><p>{len(L)} entries: " + ", ".join(f"{sum(e['kind']==k for e in L)} {k.lower()}" for k in ("Animal","Lenstroph","Fungus","Other")) + f"<br>{len(s.db['taxa'])} taxonomic groups, {len(s.db['notes'])} explanations.</p><p>Pick an entry, or press New entry. Arrow keys turn pages.</p>")
             s.right.setHtml("<h3>Entries</h3><p>" + "<br>".join(f'<a href="e:{e["id"]}">{x(e["name"])}</a>' for e in L) + "</p>"); return
         link = lambda ids: ", ".join(f'<a href="e:{i}">{x(s.db["e"][i]["name"])}</a>' for i in ids if i in s.db["e"])
         page = f"<h1>{x(e['name'])}</h1><p><i>{x(e.get('sci',''))}</i><br>{x(' › '.join(t['rank']+' '+t['name'] for t in s.chain(e.get('taxon'))))}</p>"
@@ -252,7 +252,7 @@ class Codex(QMainWindow):
         others = [o for o in s.ordered() if o["id"] != e["id"]]; e["kin"] = list(set(e["kin"]) | {o["id"] for o in others if e["id"] in o["kin"]})
         d = QDialog(s); d.setWindowTitle("Entry"); d.resize(600, min(700, QGuiApplication.primaryScreen().availableGeometry().height()-60)); outer = QVBoxLayout(d)
         area = QScrollArea(widgetResizable=True); body = QWidget(); form = QFormLayout(body); area.setWidget(body); outer.addWidget(area)
-        name = QLineEdit(e["name"]); kind = QComboBox(); kind.addItems(["Animal","Plant","Fungus","Other"]); kind.setCurrentText(e["kind"]); form.addRow("Common name", name); form.addRow("Kind", kind)
+        name = QLineEdit(e["name"]); kind = QComboBox(); kind.addItems(["Animal","Lenstroph","Fungus","Other"]); kind.setCurrentText(e["kind"]); form.addRow("Common name", name); form.addRow("Kind", kind)
         tax = QComboBox(); tax.addItem("Unclassified", "")
         for i, l in s.taxa_flat(): tax.addItem(l, i)
         tax.setCurrentIndex(max(0, tax.findData(e.get("taxon", "")))); form.addRow("Classification", tax)
