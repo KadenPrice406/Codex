@@ -23,7 +23,8 @@ FIELDS = [("habitat","Habitat"),("region","Region"),("loco","Locomotion"),("diet
 KINDS = ["Body part","Locomotion","Feeding","Senses","Behavior","Life cycle","Other"]
 RANKS = ["Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species","Clade"]
 x = html.escape
-VERSION = "2.6"
+def tk(t): return (t.get("order", 99), t["name"].lower())
+VERSION = "2.7"
 
 def decode(url): return QImage.fromData(base64.b64decode(url.split(",", 1)[1]))
 def encode(img):
@@ -177,7 +178,7 @@ class Codex(QMainWindow):
         for p in (s.left, s.right): p.document().setDefaultStyleSheet(CSS)
         s.set.setValue("size", s.size); s.show_entry()
     def zoom(s, d): s.size = max(9, min(28, s.size+d)); s.apply()
-    def ordered(s): return sorted(s.db["e"].values(), key=lambda e: e["name"].lower())
+    def ordered(s): return sorted(s.db["e"].values(), key=lambda e: (e.get("order", 99), e["name"].lower()))
     def backup(s, force=False):
         if DATA.exists() and (force or time.time()-s.last > 300):
             BACKUPS.mkdir(exist_ok=True); s.last = time.time(); shutil.copyfile(DATA, BACKUPS / f"codex-{time.strftime('%Y%m%d-%H%M%S')}.json")
@@ -185,7 +186,7 @@ class Codex(QMainWindow):
     def save(s):
         s.backup(); tmp = DATA.with_suffix(".tmp"); tmp.write_text(json.dumps(s.db), "utf-8"); os.replace(tmp, DATA); s.statusBar().showMessage(f"Saved to {DATA}")
     def seq(s):
-        T = s.db["taxa"]; out = []; by = lambda: sorted(T.values(), key=lambda t: t["name"].lower())
+        T = s.db["taxa"]; out = ["i:intro"]; by = lambda: sorted(T.values(), key=tk)
         def walk(tid):
             out.append("t:" + tid)
             out.extend(e["id"] for e in s.ordered() if e.get("taxon") == tid)
@@ -198,7 +199,7 @@ class Codex(QMainWindow):
     def order(s): return [s.db["e"][i] for i in s.seq() if i in s.db["e"]]
     def edit_cur(s):
         if s.cur and str(s.cur).startswith("t:"): s.taxa()
-        elif s.cur: s.edit(s.cur)
+        elif s.cur and s.cur != "i:intro": s.edit(s.cur)
     def index(s):
         T = s.db["taxa"]; q = s.q.text().lower(); L = s.list; L.blockSignals(True); L.clear(); cur = [None]
         hit = lambda e: q in json.dumps([e.get(k) for k in ("name","sci","kind","habitat","region","desc","parts","custom")]).lower()
@@ -208,7 +209,7 @@ class Codex(QMainWindow):
             if e["id"] == s.cur: cur[0] = i
         def build(tid, par):
             n = 0
-            for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+            for t in sorted(T.values(), key=tk):
                 if (t.get("parent") or "") == tid and t["id"] != tid:
                     it = QTreeWidgetItem(); it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); it.setText(0, t["name"]); it.setData(0, Qt.UserRole, "t:" + t["id"]); f = it.font(0); f.setBold(True); it.setFont(0, f); it.setForeground(0, QColor("#7c2a12"))
                     c = build(t["id"], it)
@@ -217,6 +218,9 @@ class Codex(QMainWindow):
                         if e.get("taxon") == t["id"] and hit(e): leaf(it, e); c += 1
                     if c: par.addChild(it); n += c
             return n
+        if not q:
+            ih = QTreeWidgetItem(L, ["Introduction"]); ih.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); ih.setData(0, Qt.UserRole, "i:intro"); f = ih.font(0); f.setBold(True); ih.setFont(0, f)
+            if s.cur in (None, "i:intro"): cur[0] = ih
         build("", L.invisibleRootItem())
         loose = [e for e in s.ordered() if (e.get("taxon") or "") not in T and hit(e)]
         if loose:
@@ -233,7 +237,7 @@ class Codex(QMainWindow):
         return out
     def taxa_flat(s, pid="", depth=0):
         out = []
-        for t in sorted(s.db["taxa"].values(), key=lambda t: t["name"].lower()):
+        for t in sorted(s.db["taxa"].values(), key=tk):
             if (t.get("parent") or "") == pid: out += [(t["id"], "   "*depth + f"{t['rank']} {t['name']}")] + s.taxa_flat(t["id"], depth+1)
         return out
     def notes_for(s, e):
@@ -243,10 +247,15 @@ class Codex(QMainWindow):
         names = {e["name"].lower(): "e:"+e["id"] for e in s.db["e"].values()}; names.update({n["title"].lower(): "n:"+n["id"] for n in s.db["notes"].values()})
         return re.sub(r"\[\[(.+?)\]\]", lambda m: f'<a href="{names[m[1].lower()]}">{m[1]}</a>' if m[1].lower() in names else m[1], x(text).replace("\n", "<br>"))
 
+    def front(s): return [n for n in s.db["notes"].values() if n.get("front")]
+    def show_intro(s):
+        roots = sorted([t for t in s.db["taxa"].values() if not t.get("parent")], key=tk)
+        s.left.setHtml("<h1>The Codex</h1><p><i>A natural history of a world of wind, heat and focused light</i></p><p>This codex records the life of a world whose weather is violent and whose nights are dark. It is a work in progress. Each entry describes what has been observed, and where study is incomplete it says so. Read the introduction first, then the kingdoms in the order given: each opens with a title page that lists its groups and sets out the ideas needed to understand them.</p><h3>The kingdoms</h3><p>" + "<br><br>".join(f'<a href="t:{t["id"]}"><b>{x(t["name"])}</b></a><br>{s.rich(t.get("desc", ""))}' for t in roots) + "</p>")
+        s.right.setHtml("<h3>The world</h3>" + "".join(f"<h3>{x(n['title'])}</h3><p>{s.rich(n['text'])}</p>" for n in sorted(s.front(), key=lambda n: ["n_heat", "n_lens", "n_dark"].index(n["id"]) if n["id"] in ["n_heat", "n_lens", "n_dark"] else 9)))
     def show_taxon(s, tid):
         T = s.db["taxa"]; loose = tid == "_"
         t = {"name": "Unclassified", "rank": "", "desc": "Entries not yet placed in any group.", "expl": []} if loose else T[tid]
-        subs = [] if loose else [c for c in sorted(T.values(), key=lambda c: c["name"].lower()) if (c.get("parent") or "") == tid]
+        subs = [] if loose else [c for c in sorted(T.values(), key=tk) if (c.get("parent") or "") == tid]
         mem = [e for e in s.ordered() if ((e.get("taxon") or "") not in T) == loose and (loose or e.get("taxon") == tid)]
         def below(i):
             out = [e for e in s.ordered() if e.get("taxon") == i]
@@ -270,7 +279,8 @@ class Codex(QMainWindow):
             if i in s.db["notes"]: out += f"<h3>{x(s.db['notes'][i]['title'])}</h3><p>{s.rich(s.db['notes'][i]['text'])}</p>"
         s.right.setHtml(out)
     def show_entry(s):
-        if s.cur and str(s.cur).startswith("t:"): return s.show_taxon(s.cur[2:])
+        if not s.cur or s.cur == "i:intro": return s.show_intro()
+        if str(s.cur).startswith("t:"): return s.show_taxon(s.cur[2:])
         e = s.db["e"].get(s.cur)
         if not e:
             L = s.ordered(); s.left.setHtml(f"<h1>The Codex</h1><p>{len(L)} entries: " + ", ".join(f"{sum(e['kind']==k for e in L)} {k.lower()}" for k in ("Animal","Lenstroph","Fungus","Other")) + f"<br>{len(s.db['taxa'])} taxonomic groups, {len(s.db['notes'])} explanations.</p><p>Pick an entry, or press New entry. Arrow keys turn pages.</p>")
@@ -534,7 +544,7 @@ class Codex(QMainWindow):
         def node(tid, x, top=False):
             ys = []
             ents = [e for e in s.ordered() if e.get("taxon") == tid]
-            kids = [t for t in sorted(T.values(), key=lambda t: t["name"].lower()) if (t.get("parent") or "") == tid and t["id"] != tid]
+            kids = [t for t in sorted(T.values(), key=tk) if (t.get("parent") or "") == tid and t["id"] != tid]
             for t in kids:
                 c = node(t["id"], x + step)
                 if c is not None: ys.append(c)
@@ -545,7 +555,7 @@ class Codex(QMainWindow):
             sc.addLine(x, my, x + 14, my, pen); sc.addLine(x + 14, min(ys), x + 14, max(ys), pen)
             for yy in ys: sc.addLine(x + 14, yy, x + step, yy, pen)
             return my
-        for t in sorted(T.values(), key=lambda t: t["name"].lower()):
+        for t in sorted(T.values(), key=tk):
             if (t.get("parent") or "") == "": node(t["id"], 10); y[0] += 18
         loose = [e for e in s.ordered() if (e.get("taxon") or "") not in T]
         if loose:
@@ -573,14 +583,18 @@ class Codex(QMainWindow):
         doc = Doc(f, pagesize=letter, title="Codex", leftMargin=.9*inch, rightMargin=.9*inch, topMargin=.9*inch, bottomMargin=.9*inch)
         doc.addPageTemplates([PageTemplate(id="p", frames=[Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height)], onPage=deco)])
         toc = TableOfContents(); toc.levelStyles = [st("l0", fontName="Times-Bold", fontSize=13, leading=20)] + [st(f"l{k}", leftIndent=14*k, leading=15, spaceAfter=0) for k in range(1, 5)]
-        story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A bestiary and herbarium", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak()]
+        roots = sorted([t for t in s.db["taxa"].values() if not t.get("parent")], key=tk)
+        intro = [head("Introduction", "intro", 0, H1), Paragraph("This codex records the life of a world whose weather is violent and whose nights are dark. It is a work in progress: each entry describes what has been observed, and where study is incomplete it says so. Read this introduction first, then the kingdoms in the order given. Each opens with a title page that lists its groups and sets out the ideas needed to understand them.", body), Paragraph("The kingdoms", H2)]
+        intro += [Paragraph(f'<a href="#x_{t["id"]}" color="#7c2a12"><b>{cl(x(t["name"]))}</b></a>: {R(t.get("desc", ""))}', body) for t in roots]
+        for n in sorted(s.front(), key=lambda n: ["n_heat", "n_lens", "n_dark"].index(n["id"]) if n["id"] in ["n_heat", "n_lens", "n_dark"] else 9): intro += [Paragraph(cl(x(n["title"])), H2), Paragraph(R(n["text"]), body)]
+        story = [Spacer(1, 2*inch), Paragraph("The Codex", H0), Paragraph("A natural history of a world of wind, heat and focused light", body), PageBreak(), Paragraph("Contents", H1), toc, PageBreak()] + intro + [PageBreak()]
         depth = lambda tid: max(0, len(s.chain(tid)) - 1)
         def taxon_flow(tid):
             T = s.db["taxa"]; loose = tid == "_"
             t = {"name": "Unclassified", "rank": "", "desc": "Entries not yet placed in any group.", "expl": []} if loose else T[tid]; lv = 0 if loose else min(depth(tid), 3)
             fl = [Spacer(1, 1.2*inch), head(t["name"], "x_" + tid, lv, H0 if lv == 0 else H1), Paragraph(f"<i>{cl(x(t['rank']))}</i>", body)]
             if t.get("desc"): fl.append(Paragraph(R(t["desc"]), body))
-            subs = [] if loose else [c for c in sorted(T.values(), key=lambda c: c["name"].lower()) if (c.get("parent") or "") == tid]
+            subs = [] if loose else [c for c in sorted(T.values(), key=tk) if (c.get("parent") or "") == tid]
             mem = [e for e in s.ordered() if ((e.get("taxon") or "") not in T) == loose and (loose or e.get("taxon") == tid)]
             if subs or mem: fl.append(Paragraph("In this group", H2))
             fl += [Paragraph(f'<a href="#x_{c["id"]}" color="#7c2a12">{cl(x(c["name"]))}</a> ({cl(x(c["rank"]))})', body) for c in subs]
@@ -589,6 +603,7 @@ class Codex(QMainWindow):
                 if i in s.db["notes"]: fl += [Paragraph(cl(x(s.db["notes"][i]["title"])), H2), Paragraph(R(s.db["notes"][i]["text"]), body)]
             return fl + [PageBreak()]
         for it in s.seq():
+            if it.startswith("i:"): continue
             if it.startswith("t:"):
                 story += taxon_flow(it[2:]); continue
             e = s.db["e"][it]; lvl = min(depth(e["taxon"]) + 1, 4) if e.get("taxon") in s.db["taxa"] else 1
